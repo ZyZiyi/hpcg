@@ -5,3 +5,16 @@ bin/HPCG-Benchmark_3*.txt
 bin/xhpcg
 bin/hpcg20*.txt
 .DS_Store
+
+# Course project: Windows / CMake / Ninja / Benchmark artifacts
+build/
+build-*/
+*.exe
+*.obj
+*.pdb
+HPCG-Benchmark_*.txt
+hpcg20*.txt
+bench_out/
+__pycache__/
+*.pyc
+.vscode/
