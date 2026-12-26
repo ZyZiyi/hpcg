@@ -21,28 +21,36 @@
 - **核心改动位置**：
   - `src/OptimizeProblem.cpp` / `src/SparseMatrix.hpp`：将原生二级指针行存储转换为连续 CSR（及多线程 NNZ 切分元数据），并确保 `A.optimizationData` 正确初始化与释放。
   - `src/ComputeSPMV.cpp`：实现可切换的多版本 SpMV 核函数（标量 CSR、AVX2/FMA3 SIMD、OpenMP + 负载均衡），保持 `A.isSpmvOptimized = true` 且全部通过 HPCG V&V 验证。
-- **独立评测与复现脚本（计划目录）**：
-  - `bench/`：独立多稀疏度 SpMV 微基准（带状 / 随机 / 长尾 / SuiteSparse 真实矩阵）、STREAM 带宽与 FP64 算力屋顶测试（Step 3 引入）。
-  - `scripts/`：一键构建（`build.ps1`）、一键正确性验证（`test.ps1`）、一键基准运行（`run_bench.ps1`）与自动绘制 Roofline / 带宽图表脚本（`plot.py`）（Step 1 起逐步完善）。
+- **独立评测与复现脚本**：
+  - `scripts/build.ps1`：一键 CMake + Ninja + MinGW-w64 统一参数构建（支持 `-Variant` 与 `-Clean`，自动输出精确 SpMV 编译命令）。
+  - `scripts/test.ps1`：一键 V&V 正确性冒烟测试（`32×32×32`，`1T`/`4T` 核验全部 4 项 `PASSED`）。
+  - `scripts/run_bench.ps1` & `scripts/parse_hpcg.py`：统一测法基准执行、原始报告归档、4 项 V&V 校验及中位数/CV%/有效带宽/加速比自动汇总。
+  - `bench/` & `scripts/plot.py`：独立多稀疏度 SpMV 微基准（带状 / 随机 / 长尾 / SuiteSparse 真实矩阵）、STREAM 带宽与 FP64 算力屋顶测试及自动画图脚本（Step 3 引入）。
 
-## 快速构建与运行提示（Windows MinGW-w64 + CMake 4.x）
+## 快速构建、验证与基线复现（Windows PowerShell 5.1 + MinGW-w64）
 
 ```powershell
-# 1. 配置与构建：
-# - 上游 CMakeLists.txt 声明 VERSION 3.0，CMake 4.x 需传策略版本下限；
-# - Windows MinGW 须开启 OpenMP 以使用 omp_get_wtime() 计时（单线程测试通过 OMP_NUM_THREADS=1 控制）。
-cmake -G Ninja -S . -B build `
-  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 `
-  -DCMAKE_BUILD_TYPE=Release `
-  -DHPCG_ENABLE_MPI=OFF `
-  -DHPCG_ENABLE_OPENMP=ON
-cmake --build build
+# 1. 一键构建（注意：PowerShell 5.1 传 CMake -D 参数已由脚本自动处理引号）
+powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -Clean -Variant v0_ref
 
-# 2. 运行注意事项：
-# - xhpcg.exe 会从当前工作目录读取 hpcg.dat 并将结果写入当前目录；
-# - 命令行传入 nx ny nz 时必须同时指定 --rt=<秒数>（否则 runningTime=0 会静默进入 quickPath），且各维度须为 8 的倍数；
-# - 确保 MinGW bin 目录在 PATH 中（加载 libgomp-1.dll 等运行时库）。
+# 2. 一键 V&V 正确性快速校验（32x32x32，1T & 4T）
+powershell -ExecutionPolicy Bypass -File scripts/test.ps1
+
+# 3. 一键运行 104x104x104 统一基线评测（--rt=30，3 次重复，1/8/16/24 线程）
+powershell -ExecutionPolicy Bypass -File scripts/run_bench.ps1 `
+  -Variant v0_ref -Nx 104 -Ny 104 -Nz 104 -RuntimeSec 30 -Repeats 3 -Threads "1,8,16,24"
 ```
+
+> 手动调用注意事项：`xhpcg.exe` 从当前工作目录读取 `hpcg.dat` 并写入结果；命令行传入 `nx ny nz` 时必须同时传入 `"--rt=<秒数>"`（否则静默进入 `quickPath`），且各维度须为 8 的倍数；PowerShell 5.1 中手动调 `cmake` 须给 `"-DCMAKE_POLICY_VERSION_MINIMUM=3.5"` 加引号；请确保 MinGW `bin/` 在 `PATH` 中。
+
+## Step 1 已验证基线成绩（`v0_ref`，`104×104×104`，`--rt=30`，3 次重复中位数）
+
+| 配置（`ComputeSPMV_ref`） | 线程数 | SpMV GFLOP/s（中位数） | CV% | 单次耗时 (ms) | 有效带宽 CSR64 (GB/s) | 相对 1T 加速比 | V&V 状态 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `v0_ref_1T`（基线） | 1 | `1.9819` | `3.37%` | `30.06` | `12.79` | `1.00×` | 4/4 `PASSED` |
+| `v0_ref_8T` | 8 | `5.3031` | `1.43%` | `11.24` | `34.22` | `2.68×` | 4/4 `PASSED` |
+| `v0_ref_16T` | 16 | `5.8464` | `0.47%` | `10.19` | `37.73` | `2.95×` | 4/4 `PASSED` |
+| `v0_ref_24T` | 24 | `6.0202` | `0.67%` | `9.90` | `38.85` | `3.04×` | 4/4 `PASSED` |
 
 > 完整的实验指标公式、预热与采样规范、数据出处及许可证信息请参见资料仓库中的 [`docs/benchmark_spec.md`](https://github.com/ZyZiyi/hpcg-docs/blob/main/docs/benchmark_spec.md) 与 [`docs/data_sources.md`](https://github.com/ZyZiyi/hpcg-docs/blob/main/docs/data_sources.md)。
 
