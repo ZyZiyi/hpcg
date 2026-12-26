@@ -19,38 +19,44 @@
 ## 核心优化与评测路线（基础版 / 进阶版）
 
 - **核心改动位置**：
-  - `src/OptimizeProblem.cpp` / `src/SparseMatrix.hpp`：将原生二级指针行存储转换为连续 CSR（及多线程 NNZ 切分元数据），并确保 `A.optimizationData` 正确初始化与释放。
-  - `src/ComputeSPMV.cpp`：实现可切换的多版本 SpMV 核函数（标量 CSR、AVX2/FMA3 SIMD、OpenMP + 负载均衡），保持 `A.isSpmvOptimized = true` 且全部通过 HPCG V&V 验证。
+  - `src/SpMV_CSR.hpp`：独立零依赖的可复用 CSR 容器与核函数库（64 字节对齐分配、`int64_t row_ptr` + `int32_t col_idx` + `double values`、`diag_pos` 对角线同步、以及分阶段 SpMV 核函数，供 HPCG 与 Step 3 独立微基准共用）。
+  - `src/OptimizeProblem.cpp` / `src/SparseMatrix.hpp`：将原生二级指针行存储转换为连续 CSR（保留原始矩阵供 `ComputeMG_ref`/`ComputeSYMGS_ref` 使用），在 `InitializeSparseMatrix` 初始化并在 `DeleteMatrix` 释放 `A.optimizationData`，在 `ReplaceMatrixDiagonal` 同步 CSR 对角元以保证 `TestCG` 严格正确，并在 `OptimizeProblemMemoryUse` 如实上报额外内存占用。
+  - `src/ComputeSPMV.cpp`：通过编译宏 `-DHPCG_SPMV_VARIANT=1..4` 切换多版本 SpMV 核函数（当前已完成阶段 1 `v1_csr` 纯标量 CSR），保持 `A.isSpmvOptimized = true` 且全部通过 HPCG 4 项 V&V 验证。
 - **独立评测与复现脚本**：
-  - `scripts/build.ps1`：一键 CMake + Ninja + MinGW-w64 统一参数构建（支持 `-Variant` 与 `-Clean`，自动输出精确 SpMV 编译命令）。
-  - `scripts/test.ps1`：一键 V&V 正确性冒烟测试（`32×32×32`，`1T`/`4T` 核验全部 4 项 `PASSED`）。
-  - `scripts/run_bench.ps1` & `scripts/parse_hpcg.py`：统一测法基准执行、原始报告归档、4 项 V&V 校验及中位数/CV%/有效带宽/加速比自动汇总。
+  - `scripts/build.ps1`：一键 CMake + Ninja + MinGW-w64 统一参数构建（支持 `-Variant v0_ref | v1_csr | ...` 与 `-Clean`，自动输出精确 SpMV 编译命令）。
+  - `scripts/test.ps1`：一键 V&V 正确性冒烟测试（`32×32×32`，`1T`/`4T` 核验全部 4 项 `PASSED`，按构建目录隔离临时工作目录）。
+  - `scripts/run_bench.ps1` & `scripts/parse_hpcg.py`：统一测法基准执行（内置 Windows 11 混合架构稳态控制：Win32 `SetProcessInformation` 关闭后台 EcoQoS、单线程动态绑定全部 P 核掩码 `GetLogicalProcessorInformationEx`、支持 `-CooldownSec`）、原始报告归档、4 项 V&V 校验及中位数/CV%/有效带宽/加速比自动汇总。
   - `bench/` & `scripts/plot.py`：独立多稀疏度 SpMV 微基准（带状 / 随机 / 长尾 / SuiteSparse 真实矩阵）、STREAM 带宽与 FP64 算力屋顶测试及自动画图脚本（Step 3 引入）。
 
-## 快速构建、验证与基线复现（Windows PowerShell 5.1 + MinGW-w64）
+## 快速构建、验证与基线/阶段 1 复现（Windows PowerShell 5.1 + MinGW-w64）
 
 ```powershell
-# 1. 一键构建（注意：PowerShell 5.1 传 CMake -D 参数已由脚本自动处理引号）
-powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -Clean -Variant v0_ref
+# 1. 一键构建（切换 -Variant v0_ref 或 v1_csr；PowerShell 5.1 的 CMake -D 引号已自动处理）
+powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -Clean -Variant v1_csr
 
-# 2. 一键 V&V 正确性快速校验（32x32x32，1T & 4T）
+# 2. 一键 V&V 正确性快速校验（32x32x32，1T & 4T，核验 4/4 PASSED）
 powershell -ExecutionPolicy Bypass -File scripts/test.ps1
 
-# 3. 一键运行 104x104x104 统一基线评测（--rt=30，3 次重复，1/8/16/24 线程）
+# 3. 一键运行 104x104x104 统一受控评测（--rt=30，3 次重复，默认关闭 EcoQoS + 1T 绑全 P 核）
 powershell -ExecutionPolicy Bypass -File scripts/run_bench.ps1 `
-  -Variant v0_ref -Nx 104 -Ny 104 -Nz 104 -RuntimeSec 30 -Repeats 3 -Threads "1,8,16,24"
+  -Variant v1_csr -Nx 104 -Ny 104 -Nz 104 -RuntimeSec 30 -Repeats 3 -Threads "1" -CooldownSec 5
 ```
 
 > 手动调用注意事项：`xhpcg.exe` 从当前工作目录读取 `hpcg.dat` 并写入结果；命令行传入 `nx ny nz` 时必须同时传入 `"--rt=<秒数>"`（否则静默进入 `quickPath`），且各维度须为 8 的倍数；PowerShell 5.1 中手动调 `cmake` 须给 `"-DCMAKE_POLICY_VERSION_MINIMUM=3.5"` 加引号；请确保 MinGW `bin/` 在 `PATH` 中。
 
-## Step 1 已验证基线成绩（`v0_ref`，`104×104×104`，`--rt=30`，3 次重复中位数）
+## 已验证 HPCG 成绩（`104×104×104`，`--rt=30`，3 次重复中位数，受控统一测法）
 
-| 配置（`ComputeSPMV_ref`） | 线程数 | SpMV GFLOP/s（中位数） | CV% | 单次耗时 (ms) | 有效带宽 CSR64 (GB/s) | 相对 1T 加速比 | V&V 状态 |
+> 统一稳态测法：`DisableEcoQoS=True`、`1T` 动态绑定全部 8 个 P 核（本机 `0xFFFF`）、`MT` 全核、`CooldownSec=5`、AC 接电 + Windows 11 平衡电源方案（详见资料仓库 [`logs/step2_hpcg_opt/`](https://github.com/ZyZiyi/hpcg-docs/tree/main/logs/step2_hpcg_opt) 与 [`notes/decision_log.md`](https://github.com/ZyZiyi/hpcg-docs/blob/main/notes/decision_log.md) D-008）。
+
+| 配置 | 线程数 | SpMV GFLOP/s（中位数） | CV% | 单次耗时 (ms) | 有效带宽 CSR64 (GB/s) | 相对 `v0_ref_1T` 加速比 | V&V 状态 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `v0_ref_1T`（基线） | 1 | `1.9819` | `3.37%` | `30.06` | `12.79` | `1.00×` | 4/4 `PASSED` |
-| `v0_ref_8T` | 8 | `5.3031` | `1.43%` | `11.24` | `34.22` | `2.68×` | 4/4 `PASSED` |
-| `v0_ref_16T` | 16 | `5.8464` | `0.47%` | `10.19` | `37.73` | `2.95×` | 4/4 `PASSED` |
-| `v0_ref_24T` | 24 | `6.0202` | `0.67%` | `9.90` | `38.85` | `3.04×` | 4/4 `PASSED` |
+| `v0_ref_1T`（统一受控基线） | 1 | `2.4324` | `6.14%` | `24.50` | `15.70` | `1.000×` | 4/4 `PASSED` |
+| `v0_ref_8T`（原版多线程参考） | 8 | `5.7140` | `2.80%` | `10.43` | `36.87` | `2.349×` | 4/4 `PASSED` |
+| `v0_ref_16T`（原版多线程参考） | 16 | `5.4924` | `9.25%` | `10.85` | `35.44` | `2.258×` | 4/4 `PASSED` |
+| `v0_ref_24T`（原版多线程参考） | 24 | `5.9911` | `3.42%` | `9.95` | `38.66` | `2.463×` | 4/4 `PASSED` |
+| **`v1_csr_1T`（阶段 1：标量 CSR）** | **1** | **`3.2578`** | **`3.56%`** | **`18.29`** | **`21.02`** | **`1.339×`** | **4/4 `PASSED`** |
+
+> 阶段 1 `v1_csr` 通过在 `OptimizeProblem` 中构建 64 字节对齐连续 CSR 副本（保留原始数组供 `ComputeMG_ref`/`ComputeSYMGS_ref` 使用，额外占用 `0.37549 GB`，转换仅耗时 `0.083 s`），使 `ComputeSPMV` 绕过原版 `1,124,864` 行共 **225.0 万个**（`matrixValues`/`mtxIndL` 各 112.5 万个；加上 `mtxIndG` 共 337.5 万个）碎裂行级堆块与二级指针追踪，在不开启 SIMD 与多线程的前提下即带来 **+33.9%** 净加速（未改动对照组 `MG` 中位数偏差仅 `-2.3%`，按各轮 `SpMV/MG` 中位数计算的同频归一比值由 `1.0128` 提升至 `1.4124`，提升 **`1.395×`**）。Step 1 未关闭 EcoQoS 的初始基线归档仍完整保留在资料仓库 [`logs/step1_baseline/`](https://github.com/ZyZiyi/hpcg-docs/tree/main/logs/step1_baseline)。
 
 > 完整的实验指标公式、预热与采样规范、数据出处及许可证信息请参见资料仓库中的 [`docs/benchmark_spec.md`](https://github.com/ZyZiyi/hpcg-docs/blob/main/docs/benchmark_spec.md) 与 [`docs/data_sources.md`](https://github.com/ZyZiyi/hpcg-docs/blob/main/docs/data_sources.md)。
 

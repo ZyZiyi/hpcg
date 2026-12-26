@@ -12,7 +12,8 @@ param(
     [int]$Ny = 32,
     [int]$Nz = 32,
     [int]$RuntimeSec = 2,
-    [string]$Threads = "1,4"
+    [string]$Threads = "1,4",
+    [string]$WorkDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -48,8 +49,23 @@ if (-not (Test-Path $ExePath)) {
     throw "Executable not found: $ExePath. Run scripts/build.ps1 first."
 }
 
-$WorkDir = Join-Path $RepoRoot "bench_out\test_vv"
-New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+$ResolvedWorkDir = if ([string]::IsNullOrWhiteSpace($WorkDir)) {
+    $normBuildPath = [System.IO.Path]::GetFullPath($ResolvedBuildDir).ToLowerInvariant()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($normBuildPath))
+        $shortHash = ([System.BitConverter]::ToString($hashBytes, 0, 4) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+    $buildTag = (Split-Path -Leaf $ResolvedBuildDir) -replace '[^A-Za-z0-9_.-]', '_'
+    Join-Path $RepoRoot ("bench_out\test_vv_" + $buildTag + "_" + $shortHash)
+} elseif ([System.IO.Path]::IsPathRooted($WorkDir)) {
+    $WorkDir
+} else {
+    Join-Path $RepoRoot $WorkDir
+}
+New-Item -ItemType Directory -Force -Path $ResolvedWorkDir | Out-Null
 
 # Save and sanitize OpenMP env vars (MinGW libgomp does not support affinity vars)
 $savedOmpThreads = $env:OMP_NUM_THREADS
@@ -62,7 +78,7 @@ Write-Host "=== HPCG V&V Correctness Test (${Nx}x${Ny}x${Nz}, --rt=${RuntimeSec}
 
 try {
     foreach ($t in $ThreadList) {
-        $runDir = Join-Path $WorkDir ("t" + $t)
+        $runDir = Join-Path $ResolvedWorkDir ("t" + $t)
         if (Test-Path $runDir) {
             Remove-Item -Recurse -Force $runDir
         }

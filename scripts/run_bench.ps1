@@ -18,10 +18,123 @@ param(
     [string]$Threads = "1,8,16,24",
     [string]$OutDir = "bench_out\hpcg_bench",
     [string]$ArchiveDir = "",
-    [switch]$AppendToExistingCsv
+    [switch]$AppendToExistingCsv,
+    [switch]$NoDisableEcoQoS,
+    [switch]$NoPinSingleThreadPCore,
+    [string]$AffinityMaskHex = "",
+    [int]$CooldownSec = 0
 )
 
 $ErrorActionPreference = "Stop"
+
+$DisableEcoQoS = -not $NoDisableEcoQoS.IsPresent
+$PinSingleThreadPCore = -not $NoPinSingleThreadPCore.IsPresent
+
+if (-not ("Win32BenchCtlV3" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class Win32BenchCtlV3 {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_POWER_THROTTLING_STATE {
+        public uint Version;
+        public uint ControlMask;
+        public uint StateMask;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetProcessInformation(
+        IntPtr hProcess,
+        int ProcessInformationClass,
+        ref PROCESS_POWER_THROTTLING_STATE ProcessInformation,
+        uint ProcessInformationSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetLogicalProcessorInformationEx(
+        int RelationshipType,
+        IntPtr Buffer,
+        ref uint ReturnedLength);
+
+    public static bool DisableEcoQoS(IntPtr hProcess) {
+        var state = new PROCESS_POWER_THROTTLING_STATE {
+            Version = 1,
+            ControlMask = 1, // PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            StateMask = 0    // Disable EcoQoS power throttling
+        };
+        return SetProcessInformation(hProcess, 4, ref state, (uint)Marshal.SizeOf(state));
+    }
+
+    // Dynamically builds the processor-group-0 bitmask of all highest-EfficiencyClass cores (P-cores on hybrid CPUs).
+    public static ulong GetPCoreAffinityMask() {
+        uint len = 0;
+        GetLogicalProcessorInformationEx(0, IntPtr.Zero, ref len); // RelationProcessorCore = 0
+        if (len == 0) return 0UL;
+        IntPtr buf = Marshal.AllocHGlobal((int)len);
+        try {
+            if (!GetLogicalProcessorInformationEx(0, buf, ref len)) return 0UL;
+            byte maxEff = 0;
+            int offset = 0;
+            while (offset + 48 <= (int)len) {
+                int rel = Marshal.ReadInt32(buf, offset);
+                int size = Marshal.ReadInt32(buf, offset + 4);
+                if (size < 48 || offset + size > (int)len) break;
+                if (rel == 0) {
+                    ushort groupCount = (ushort)Marshal.ReadInt16(buf, offset + 30);
+                    ushort group = (ushort)Marshal.ReadInt16(buf, offset + 40);
+                    if (groupCount > 0 && group == 0) {
+                        byte effClass = Marshal.ReadByte(buf, offset + 9);
+                        if (effClass > maxEff) maxEff = effClass;
+                    }
+                }
+                offset += size;
+            }
+            ulong mask = 0UL;
+            offset = 0;
+            while (offset + 48 <= (int)len) {
+                int rel = Marshal.ReadInt32(buf, offset);
+                int size = Marshal.ReadInt32(buf, offset + 4);
+                if (size < 48 || offset + size > (int)len) break;
+                if (rel == 0) {
+                    ushort groupCount = (ushort)Marshal.ReadInt16(buf, offset + 30);
+                    ushort group = (ushort)Marshal.ReadInt16(buf, offset + 40);
+                    byte effClass = Marshal.ReadByte(buf, offset + 9);
+                    ulong coreMask = unchecked((ulong)Marshal.ReadInt64(buf, offset + 32));
+                    if (groupCount > 0 && group == 0 && effClass == maxEff) {
+                        mask |= coreMask;
+                    }
+                }
+                offset += size;
+            }
+            return mask;
+        } finally {
+            Marshal.FreeHGlobal(buf);
+        }
+    }
+
+    public static IntPtr MaskToIntPtr(ulong mask) {
+        return new IntPtr(unchecked((long)mask));
+    }
+}
+"@
+}
+
+[UInt64]$DetectedPCoreMask = [Win32BenchCtlV3]::GetPCoreAffinityMask()
+if ($DetectedPCoreMask -eq [UInt64]0) {
+    $DetectedPCoreMask = [UInt64]1
+}
+
+[UInt64]$ExplicitAffinityMask = [UInt64]0
+if (-not [string]::IsNullOrWhiteSpace($AffinityMaskHex)) {
+    $cleanHex = ($AffinityMaskHex.Trim() -replace '^0[xX]', '')
+    $ExplicitAffinityMask = [Convert]::ToUInt64($cleanHex, 16)
+    if ($ExplicitAffinityMask -eq [UInt64]0) {
+        throw "Invalid AffinityMaskHex '$AffinityMaskHex' (must be non-zero hex mask, e.g. '0xFFFF' or '0xFF0000')."
+    }
+}
+if ($CooldownSec -lt 0) {
+    throw "CooldownSec must be >= 0."
+}
 
 [int[]]$ThreadList = @($Threads -split "[,\s;]+" | Where-Object { $_ -ne "" } | ForEach-Object { [int]$_ })
 if ($ThreadList.Count -eq 0) {
@@ -103,22 +216,36 @@ if (Test-Path $compileDb) {
     if ($spmvEntry) { $compileCmd = $spmvEntry.command }
 }
 
+$pCoreHex = "0x" + $DetectedPCoreMask.ToString("X")
+$affinityPolicyDesc = if ($ExplicitAffinityMask -ne [UInt64]0) {
+    "explicit:0x" + $ExplicitAffinityMask.ToString("X")
+} elseif ($PinSingleThreadPCore) {
+    "auto (1T->P-cores $pCoreHex, MT->all)"
+} else {
+    "os_default"
+}
+
 $meta = [ordered]@{
-    timestamp            = (Get-Date -Format "yyyy-MM-ddTHH:mm:ssK")
-    variant              = $Variant
-    git_commit           = $gitCommit
-    git_branch           = $gitBranch
-    git_dirty            = $gitDirty
-    grid                 = "${Nx}x${Ny}x${Nz}"
-    runtime_arg_sec      = $RuntimeSec
-    repeats              = $Repeats
-    threads_list         = $ThreadList
-    compiler             = $gppVer
-    compile_cmd_spmv     = $compileCmd
-    ac_plugged           = $acPlugged
-    power_scheme         = $powerScheme
-    power_overlay_ac     = $overlayAc
-    openmp_affinity_note = "MinGW-w64 libgomp (winpthreads) does not support OMP_PROC_BIND/OMP_PLACES; unset to avoid ignored warnings."
+    timestamp               = (Get-Date -Format "yyyy-MM-ddTHH:mm:ssK")
+    variant                 = $Variant
+    git_commit              = $gitCommit
+    git_branch              = $gitBranch
+    git_dirty               = $gitDirty
+    grid                    = "${Nx}x${Ny}x${Nz}"
+    runtime_arg_sec         = $RuntimeSec
+    repeats                 = $Repeats
+    threads_list            = $ThreadList
+    compiler                = $gppVer
+    compile_cmd_spmv        = $compileCmd
+    ac_plugged              = $acPlugged
+    power_scheme            = $powerScheme
+    power_overlay_ac        = $overlayAc
+    disable_eco_qos         = $DisableEcoQoS
+    pin_single_thread_pcore = $PinSingleThreadPCore
+    detected_pcore_mask     = $pCoreHex
+    cpu_affinity_policy     = $affinityPolicyDesc
+    cooldown_sec            = $CooldownSec
+    openmp_affinity_note    = "MinGW-w64 libgomp (winpthreads) does not support OMP_PROC_BIND/OMP_PLACES; unset to avoid ignored warnings. Hybrid-CPU stability uses Win32 SetProcessInformation(DisableEcoQoS) and dynamic P-core mask via GetLogicalProcessorInformationEx."
 }
 $MetaPath = Join-Path $ResolvedOutDir ("metadata_" + $Variant + ".json")
 $metaJson = $meta | ConvertTo-Json -Depth 4
@@ -128,6 +255,7 @@ Write-Host "=== Standardized HPCG Benchmark ==="
 Write-Host "Variant  : $Variant (commit $gitCommit on $gitBranch, dirty=$gitDirty)"
 Write-Host "Grid     : ${Nx}x${Ny}x${Nz} | --rt=${RuntimeSec}s | Repeats=$Repeats | Threads=$($ThreadList -join ',')"
 Write-Host "Power    : ac_plugged=$acPlugged | $powerScheme | overlay_ac='$overlayAc'"
+Write-Host "SchedCtl : DisableEcoQoS=$DisableEcoQoS | Affinity=$affinityPolicyDesc"
 Write-Host "OutDir   : $ResolvedOutDir"
 
 # Save and sanitize OpenMP env vars (MinGW libgomp does not support affinity vars)
@@ -153,12 +281,29 @@ try {
             Write-Host "`n[$ts] Running $Variant | threads=$t | repeat=$r/$Repeats ..."
 
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            Push-Location $runSubDir
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $ExePath
+            $psi.Arguments = "$Nx $Ny $Nz --rt=$RuntimeSec"
+            $psi.WorkingDirectory = $runSubDir
+            $psi.UseShellExecute = $false
+
+            $proc = [System.Diagnostics.Process]::Start($psi)
             try {
-                & $ExePath $Nx $Ny $Nz "--rt=$RuntimeSec"
-                $exitCode = $LASTEXITCODE
+                if ($DisableEcoQoS) {
+                    $ecoOk = [Win32BenchCtlV3]::DisableEcoQoS($proc.Handle)
+                    if (-not $ecoOk) {
+                        Write-Warning "Win32 DisableEcoQoS returned false for PID $($proc.Id)."
+                    }
+                }
+                if ($ExplicitAffinityMask -ne [UInt64]0) {
+                    $proc.ProcessorAffinity = [Win32BenchCtlV3]::MaskToIntPtr($ExplicitAffinityMask)
+                } elseif ($PinSingleThreadPCore -and $t -eq 1) {
+                    $proc.ProcessorAffinity = [Win32BenchCtlV3]::MaskToIntPtr($DetectedPCoreMask)
+                }
+                $proc.WaitForExit()
+                $exitCode = $proc.ExitCode
             } finally {
-                Pop-Location
+                $proc.Dispose()
             }
             $sw.Stop()
 
@@ -189,6 +334,9 @@ try {
 
             if ($LASTEXITCODE -ne 0) {
                 throw "V&V check or CSV append failed for $savedName."
+            }
+            if ($CooldownSec -gt 0) {
+                Start-Sleep -Seconds $CooldownSec
             }
         }
     }

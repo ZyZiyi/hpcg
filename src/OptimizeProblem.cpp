@@ -19,6 +19,10 @@
  */
 
 #include "OptimizeProblem.hpp"
+#if defined(HPCG_SPMV_VARIANT) && (HPCG_SPMV_VARIANT >= 1)
+#include "SpMV_CSR.hpp"
+#include <cassert>
+#endif
 /*!
   Optimizes the data structures used for CG iteration to increase the
   performance of the benchmark version of the preconditioned CG algorithm.
@@ -36,6 +40,31 @@
 */
 int OptimizeProblem(SparseMatrix & A, CGData & data, Vector & b, Vector & x, Vector & xexact) {
 
+#if defined(HPCG_SPMV_VARIANT) && (HPCG_SPMV_VARIANT >= 1)
+  (void)data;
+  (void)b;
+  (void)x;
+  (void)xexact;
+
+  if (A.optimizationData != 0) {
+    spmv_csr::destroy_csr(static_cast<spmv_csr::CSRMatrix *>(A.optimizationData));
+    A.optimizationData = 0;
+  }
+
+  spmv_csr::CSRMatrix * csr = spmv_csr::build_csr_from_row_pointers(
+      static_cast<int64_t>(A.localNumberOfRows),
+      static_cast<int64_t>(A.localNumberOfColumns),
+      A.nonzerosInRow,
+      A.mtxIndL,
+      A.matrixValues,
+      A.matrixDiagonal);
+  if (!csr) {
+    return 1;
+  }
+  assert(csr->nnz == static_cast<int64_t>(A.localNumberOfNonzeros));
+  A.optimizationData = csr;
+  return 0;
+#else
   // This function can be used to completely transform any part of the data structures.
   // Right now it does nothing, so compiling with a check for unused variables results in complaints
 
@@ -97,11 +126,17 @@ int OptimizeProblem(SparseMatrix & A, CGData & data, Vector & b, Vector & x, Vec
 #endif
 
   return 0;
+#endif // HPCG_SPMV_VARIANT >= 1
 }
 
 // Helper function (see OptimizeProblem.hpp for details)
 double OptimizeProblemMemoryUse(const SparseMatrix & A) {
 
+#if defined(HPCG_SPMV_VARIANT) && (HPCG_SPMV_VARIANT >= 1)
+  return spmv_csr::memory_use_bytes(
+      static_cast<const spmv_csr::CSRMatrix *>(A.optimizationData));
+#else
   return 0.0;
+#endif
 
 }
