@@ -15,6 +15,8 @@ build-*/
 HPCG-Benchmark_*.txt
 hpcg20*.txt
 bench_out/
+data/
+build_bench/
 __pycache__/
 *.pyc
 .vscode/

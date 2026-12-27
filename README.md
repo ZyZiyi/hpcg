@@ -26,11 +26,12 @@
   - `scripts/build.ps1`：一键 CMake + Ninja + MinGW-w64 统一参数构建（支持 `-Variant v0_ref | v1_csr | v2_csr_simd | v3_csr_omp_static | v4_csr_omp_bal` 与 `-Clean`，自动输出精确 SpMV 编译命令）。
   - `scripts/test.ps1`：一键 V&V 正确性冒烟测试（`32×32×32`，默认 `1T`/`4T` 且支持 `-Threads "1,4,8,16,24"`，核验全部 4 项 `PASSED`，按构建目录隔离临时工作目录）。
   - `scripts/run_bench.ps1` & `scripts/parse_hpcg.py`：统一测法基准执行（内置 Windows 11 混合架构稳态控制：Win32 `SetProcessInformation` 关闭后台 EcoQoS、单线程动态绑定全部 P 核掩码 `GetLogicalProcessorInformationEx`、支持 `-PinPolicy none|pcore_phys|pcore_smt|compact` 线程绑核消融与 `-CooldownSec`）、原始报告归档、4 项 V&V 校验及中位数/CV%/有效带宽/加速比自动汇总。
-  - `bench/` & `scripts/plot.py`：独立多稀疏度 SpMV 微基准（带状 / 随机 / 长尾 / SuiteSparse 真实矩阵）、STREAM 带宽与 FP64 算力屋顶测试及自动画图脚本（Step 3 引入）。
+  - `bench/` & `scripts/plot.py`：独立多稀疏度 SpMV 微基准（`bench/spmv_bench.cpp`，直接复用 `src/SpMV_CSR.hpp` 并附带 `bench/sell4.hpp` SELL-4 进阶对照与 `bench/mtx_reader.hpp` Matrix Market 读取器）、多级 STREAM 带宽（`bench/stream_triad.cpp`，含无写分配 NT 主存屋顶）、稳态 FP64 算力峰值（`bench/fp64_peak.cpp`）、一键脚本（`scripts/build_bench.ps1`、`download_suitesparse.ps1`、`run_microbench.ps1`）及自动 300 DPI 绘图脚本 `scripts/plot.py`（Step 3 已完成）。
 
-## 快速构建、验证与 Step 2 全阶段复现（Windows PowerShell 5.1 + MinGW-w64）
+## 快速构建、验证与 Step 2 / Step 3 一键复现（Windows PowerShell 5.1 + MinGW-w64）
 
 ```powershell
+# --- Step 2: HPCG 内置 SpMV 优化 ---
 # 1. 一键构建（切换 -Variant v0_ref | v1_csr | v2_csr_simd | v3_csr_omp_static | v4_csr_omp_bal）
 powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -Clean -Variant v4_csr_omp_bal
 
@@ -40,6 +41,19 @@ powershell -ExecutionPolicy Bypass -File scripts/test.ps1 -Threads "1,4,8,16,24"
 # 3. 一键运行 104x104x104 统一受控评测（--rt=30，3 次重复，默认关闭 EcoQoS + 1T 绑全 P 核；可追加 -PinPolicy 与 -ArchiveDir）
 powershell -ExecutionPolicy Bypass -File scripts/run_bench.ps1 `
   -Variant v4_csr_omp_bal -Nx 104 -Ny 104 -Nz 104 -RuntimeSec 30 -Repeats 3 -Threads "1,8,16,24" -CooldownSec 5
+
+# --- Step 3: 独立多稀疏度微基准 + Roofline / CPI + 报告自动绘图 ---
+# 4. 构建全部微基准并执行汇编核验（-Wall -Wextra -Werror 零告警）
+powershell -ExecutionPolicy Bypass -File scripts/build_bench.ps1 -CheckAsm
+
+# 5. 下载并 SHA256 校验 3 个 SuiteSparse 真实矩阵（AMD/G3_circuit, Boeing/pwtk, SNAP/wiki-Talk -> data/suitesparse/）
+powershell -ExecutionPolicy Bypass -File scripts/download_suitesparse.ps1
+
+# 6. 一键执行全套 Step 3 正式微基准（STREAM + FP64 Peak + 稀疏度 + 幂律 + 工作集 + 8P+8E 扩展 + CPI + MTX）
+powershell -ExecutionPolicy Bypass -File scripts/run_microbench.ps1 -Suites all -Warmup 5 -Samples 30 -CooldownSec 3
+
+# 7. 自动生成全部 5 张 300 DPI 报告配图（零 pandas 依赖，输出至 E:\hpcg-docs\report\figures\）
+python scripts/plot.py
 ```
 
 > 手动调用注意事项：`xhpcg.exe` 从当前工作目录读取 `hpcg.dat` 并写入结果；命令行传入 `nx ny nz` 时必须同时传入 `"--rt=<秒数>"`（否则静默进入 `quickPath`），且各维度须为 8 的倍数；PowerShell 5.1 中手动调 `cmake` 须给 `"-DCMAKE_POLICY_VERSION_MINIMUM=3.5"` 加引号；请确保 MinGW `bin/` 在 `PATH` 中。
@@ -71,6 +85,13 @@ powershell -ExecutionPolicy Bypass -File scripts/run_bench.ps1 `
 >   1. **多线程扩展与并行 First-Touch 构建**：`v3_csr_omp_static` 在 OpenMP 并行函数内完整保留 12 指令双累加器 AVX2+FMA3 gather 主循环，并通过并行 First-Touch 将 `OptimizeProblem` 耗时由 `0.083–0.091 s` 压缩至 `0.022–0.026 s`（同变体 `1T/MT` 提速 **`3.3–4.1×`**）；在 8/16/24T 下稳定达到 `9.07 / 9.20 / 9.55 GFLOP/s`（`58.50 / 59.38 / 61.62 GB/s`，`CV <= 1.48%`），相对同线程 `v0_ref` 提速 **`1.59–1.68×`**。
 >   2. **按 NNZ 前缀和切分 + 动态任务窃取（`v4_csr_omp_bal`）**：按 NNZ 前缀和二分将矩阵均分为 `8 × max_threads` 个连续行块（额外开销仅 `~1 KB`，24T 下 `OptimizeProblemMemoryUse = 0.375491 GB`）并以 `schedule(dynamic, 1)` 调度，兼顾长尾稀疏矩阵与 8P+8E 异构核速度差；在 `8T` 达 **`10.0220 GFLOP/s`**（`64.67 GB/s`，`4.120×`，`CV=0.94%`），在 `16T` 达到全局峰值 **`10.4243 GFLOP/s`**（`5.72 ms/call`，有效带宽 **`67.27 GB/s`** = DDR5-5600 理论峰值 `89.6 GB/s` 的 **`75.1%`**，相对 `v0_ref_1T` 加速 **`4.286×`**、相对 `v0_ref_16T` 加速 **`1.898×`**、相对 `v0_ref_24T` 加速 **`1.740×`**）；24T 下受双通道带宽饱和、30 MB L3 共享争用与 192 块动态队列同步开销影响回落至 `9.2530 GFLOP/s`（但同频 `SpMV/MG = 3.8441` 仍高于 `v3_24T` 的 `3.7754`）。此时 SpMV 在整次 CG 迭代中占比已缩至 ~4%（未改动 `MG` 占 ~94%），依 Amdahl 定律端到端总分主要受 `MG` 锚定。
 >   3. **8P+8E 异构核 Win32 绑核消融（`logs/step2_pinning_ablation/`，27 轮 30s×3 正式归档）**：针对 MinGW `libgomp` 不支持 `OMP_PROC_BIND` 的限制，内置基于 Win32 `GetLogicalProcessorInformationEx` + `SetThreadAffinityMask` 的 `SPMV_PIN_POLICY` 工具。实测证实：当 `pcore_phys` 将 16 线程强制绑定到 8 个物理 P 核 + 8 个物理 E 核时，`v3` 静态划分因 P 核在屏障处苦等慢速 E 核而从 8P 的 `8.2798` 暴跌至 **`6.4860 GFLOP/s`**（`41.85 GB/s`，`SpMV/MG` 由 `3.45` 跌至 `2.52`）；而切换为 `v4` 按 NNZ 动态任务窃取后，同绑核下 `16T` 立即拉回至 **`9.1047 GFLOP/s`**（**`+40.4%`**，同频 `SpMV/MG` **`+50.0%`**），`24T` 由 `7.7202` 拉升至 **`10.0552 GFLOP/s`**（**`+30.2%`**）；同时对比可见，Windows 11 下开启 `DisableEcoQoS=True` 并将多线程交由 Intel Thread Director 动态调度（`PinPolicy=none`）搭配 `v4` 动态 NNZ 块，既避免了死绑单核遭遇 OS DPC/时钟中断导致的抖动（硬绑核 `CV` 达 `7%–16.5%`），又取得了最高稳态带宽（`67.27 GB/s`）。Step 1 初始历史基线归档仍完整保留在资料仓库 [`logs/step1_baseline/`](https://github.com/ZyZiyi/hpcg-docs/tree/main/logs/step1_baseline)。
+
+## 已验证 Step 3 独立微基准与 Roofline 关键成绩（`logs/step3_microbench/`）
+
+- **多级硬件屋顶**：官方 McCalpin STREAM 5.10（384 MiB）8T Triad **`67.50 GB/s`**（Copy `68.64 GB/s`）；无写分配 NT-STREAM 16T **`70.17 GB/s`**（24T 峰值 `74.93 GB/s` = DDR5 理论 `83.6%`）；片上缓存 16T L1/L2/L3 屋顶分别为 `1208.9 / 634.5 / 393.3 GB/s`；实测稳态 AVX2+FMA3 FP64 峰值 `1T = 68.47`、`16T = 439.79`、**`24T = 520.36 GFLOP/s`**（多核脊点 $\text{AI}^* = 7.42\;\text{FLOP/B}$，SpMV 位于脊点左侧 `45–87×`）。
+- **多稀疏度（$\bar{k}=4..512$，工作集 `241–360 MB` $\gg$ L3）**：`16T v4` 带状矩阵稳定于 `62.3–71.6 GB/s`（$\bar{k}=27$ 为 `67.53 GB/s`，与 HPCG `67.27 GB/s` 误差仅 `0.4%`）；均匀随机矩阵于 $\bar{k}=4$（`x=40 MB > L3`）受 8× 缓存行浪费崩至 **`19.42 GB/s`**，随 $N$ 缩小、`x` 进入 L2（$\bar{k}=128, x=1.25\text{ MB}$）恢复至 **`66.22 GB/s`**（达带状 `97.8%`）。
+- **8P+8E 核扩展、长尾与 SuiteSparse 真实矩阵（100% 误差 `< 1.5e-14`）**：单 P 核有效带宽（`25.9 GB/s`）为单 E 核（`5.72 GB/s`）的 **`4.53×`**（8 E 核总和 `25.15 GB/s` 仍低于 1 P 核）；在合成长尾 `powerlaw_skewed`（16T）与真实图 `SNAP/wiki-Talk`（24T，$k_{\max}=100{,}022$）上，`v4_omp_nnz_dyn` 相对 `v3_omp_static` 分别实现 **`1.95×`**（`53.59 vs 27.49 GB/s`）与 **`3.01×`**（`29.08 vs 9.65 GB/s`；`16T` 为 `2.77×`）加速；规则结构力学矩阵 `Boeing/pwtk`（16T）上进阶格式 `SELL-4`（`pad=1.007×`）达 **`73.87 GB/s`（`11.87 GFLOP/s`）**，而在幂律图 `wiki-Talk` 上因 `3.152×` 零填充膨胀反跌至 `6.33 GB/s`（静态）。
+- **全部 5 张 300 DPI 报告图表**：由 `python scripts/plot.py` 自动输出至资料仓库 [`report/figures/`](https://github.com/ZyZiyi/hpcg-docs/tree/main/report/figures)（`fig4_1` ~ `fig4_5`）。
 
 > 完整的实验指标公式、预热与采样规范、数据出处及许可证信息请参见资料仓库中的 [`docs/benchmark_spec.md`](https://github.com/ZyZiyi/hpcg-docs/blob/main/docs/benchmark_spec.md) 与 [`docs/data_sources.md`](https://github.com/ZyZiyi/hpcg-docs/blob/main/docs/data_sources.md)。
 

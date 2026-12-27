@@ -1,0 +1,130 @@
+<#
+.SYNOPSIS
+  Download and extract SuiteSparse Matrix Collection (.mtx) files.
+.DESCRIPTION
+  Downloads .tar.gz archives (default: AMD/G3_circuit, Boeing/pwtk, SNAP/wiki-Talk),
+  auto-detects the Windows system proxy for curl.exe (with Invoke-WebRequest fallback),
+  extracts the primary <Name>.mtx into data\suitesparse\<Name>\<Name>.mtx, and logs
+  file size and SHA256.
+#>
+[CmdletBinding()]
+param(
+    [string]$Matrices = "AMD/G3_circuit,Boeing/pwtk,SNAP/wiki-Talk",
+    [string]$DataDir = "data\suitesparse",
+    [switch]$Force
+)
+
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$ResolvedDataDir = if ([System.IO.Path]::IsPathRooted($DataDir)) { $DataDir } else { Join-Path $RepoRoot $DataDir }
+New-Item -ItemType Directory -Force -Path $ResolvedDataDir | Out-Null
+
+$MatrixList = @($Matrices -split "[,\s;]+" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+if ($MatrixList.Count -eq 0) {
+    throw "Matrices list cannot be empty."
+}
+
+$HasCurl = $null -ne (Get-Command "curl.exe" -ErrorAction SilentlyContinue)
+$HasTar = $null -ne (Get-Command "tar.exe" -ErrorAction SilentlyContinue)
+if (-not $HasTar) {
+    throw "Required tool 'tar.exe' was not found on PATH."
+}
+
+$SysProxy = [System.Net.WebRequest]::GetSystemWebProxy()
+
+foreach ($spec in $MatrixList) {
+    $parts = $spec.Trim() -split "/"
+    if ($parts.Count -ne 2 -or [string]::IsNullOrWhiteSpace($parts[0]) -or [string]::IsNullOrWhiteSpace($parts[1])) {
+        throw "Invalid matrix spec '$spec' (expected Group/Name, e.g. AMD/G3_circuit)."
+    }
+    $group = $parts[0]
+    $name = $parts[1]
+    $targetDir = Join-Path $ResolvedDataDir $name
+    $targetMtx = Join-Path $targetDir ($name + ".mtx")
+    $archivePath = Join-Path $targetDir ($name + ".tar.gz")
+    $url = "https://suitesparse-collection-website.herokuapp.com/MM/$group/$name.tar.gz"
+
+    New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+
+    if ((Test-Path $targetMtx) -and (-not $Force)) {
+        $info = Get-Item $targetMtx
+        $hash = (Get-FileHash -Algorithm SHA256 -Path $targetMtx).Hash
+        Write-Host ("[SKIP] {0}: already exists ({1:N0} bytes, SHA256={2})" -f $spec, $info.Length, $hash)
+        continue
+    }
+
+    Write-Host "`n[DOWNLOAD] $spec from $url ..."
+    $uriObj = [System.Uri]$url
+    $proxyUri = $SysProxy.GetProxy($uriObj)
+    $useProxy = ($null -ne $proxyUri -and (-not $SysProxy.IsBypassed($uriObj)) -and ($proxyUri.AbsoluteUri -ne $uriObj.AbsoluteUri))
+
+    $downloaded = $false
+    if ($HasCurl) {
+        $curlArgs = @("-f", "-L", "--retry", "3", "--connect-timeout", "20", "-o", $archivePath)
+        if ($useProxy) {
+            Write-Host "  Using system proxy: $($proxyUri.AbsoluteUri)"
+            $curlArgs += @("-x", $proxyUri.AbsoluteUri)
+        }
+        $curlArgs += $url
+        & curl.exe @curlArgs
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $archivePath)) {
+            $downloaded = $true
+        } else {
+            Write-Warning "curl.exe failed (exit code $LASTEXITCODE) for $spec; trying Invoke-WebRequest fallback..."
+        }
+    }
+
+    if (-not $downloaded) {
+        try {
+            $iwrParams = @{
+                Uri             = $url
+                OutFile         = $archivePath
+                UseBasicParsing = $true
+                TimeoutSec      = 300
+            }
+            if ($useProxy) {
+                $iwrParams["Proxy"] = $proxyUri.AbsoluteUri
+            }
+            Invoke-WebRequest @iwrParams
+            if (Test-Path $archivePath) {
+                $downloaded = $true
+            }
+        } catch {
+            Write-Error "Failed to download $spec from $url : $($_.Exception.Message)"
+            throw
+        }
+    }
+
+    $tarInfo = Get-Item $archivePath
+    $tarHash = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash
+    Write-Host ("  Archive: {0:N0} bytes | SHA256={1}" -f $tarInfo.Length, $tarHash)
+
+    $extractTmp = Join-Path $targetDir "_extract_tmp"
+    if (Test-Path $extractTmp) {
+        Remove-Item -Recurse -Force $extractTmp
+    }
+    New-Item -ItemType Directory -Force -Path $extractTmp | Out-Null
+
+    & tar.exe -xzf $archivePath -C $extractTmp
+    if ($LASTEXITCODE -ne 0) {
+        throw "tar.exe extraction failed for $archivePath (exit code $LASTEXITCODE)."
+    }
+
+    $foundMtx = Get-ChildItem -Path $extractTmp -Recurse -Filter ($name + ".mtx") | Select-Object -First 1
+    if (-not $foundMtx) {
+        $foundMtx = Get-ChildItem -Path $extractTmp -Recurse -Filter "*.mtx" | Sort-Object Length -Descending | Select-Object -First 1
+    }
+    if (-not $foundMtx) {
+        throw "No .mtx file found inside archive $archivePath."
+    }
+
+    Move-Item -Force -Path $foundMtx.FullName -Destination $targetMtx
+    Remove-Item -Recurse -Force $extractTmp
+
+    $mtxInfo = Get-Item $targetMtx
+    $mtxHash = (Get-FileHash -Algorithm SHA256 -Path $targetMtx).Hash
+    Write-Host ("  [OK] Extracted: {0} ({1:N0} bytes | SHA256={2})" -f $targetMtx, $mtxInfo.Length, $mtxHash)
+}
+
+Write-Host "`nSuiteSparse download complete."
