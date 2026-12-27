@@ -26,6 +26,13 @@
 #include <malloc.h>
 #endif
 
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#define SPMV_HAVE_AVX2_FMA 1
+#include <immintrin.h>
+#else
+#define SPMV_HAVE_AVX2_FMA 0
+#endif
+
 #if defined(_MSC_VER)
 #define SPMV_RESTRICT __restrict
 #elif defined(__GNUC__) || defined(__clang__)
@@ -288,6 +295,97 @@ inline void spmv_csr_scalar(
     }
     y[i] = sum;
   }
+}
+
+#if SPMV_HAVE_AVX2_FMA
+namespace detail {
+
+inline double hsum256_pd(__m256d v) {
+  const __m128d lo = _mm256_castpd256_pd128(v);
+  const __m128d hi = _mm256_extractf128_pd(v, 1);
+  const __m128d s2 = _mm_add_pd(lo, hi);
+  const __m128d sh = _mm_unpackhi_pd(s2, s2);
+  return _mm_cvtsd_f64(_mm_add_sd(s2, sh));
+}
+
+} // namespace detail
+#endif
+
+/*!
+  Stage 2 (v2_csr_simd): Single-threaded AVX2+FMA3 general CSR SpMV kernel.
+  Design (selected via controlled 1T Raptor Lake A/B benchmarking on 104^3):
+  - 2-accumulator 8-wide unrolled main loop using hardware gather
+    (_mm_loadu_si128 + _mm256_i32gather_pd) + _mm256_loadu_pd + _mm256_fmadd_pd.
+    On i7-14650HX (Raptor Cove, unaffected by GDS/Downfall), gather cuts loop
+    body to 12 instructions and beats manual scalar packing at both 4-wide and
+    8-wide (up to +16.6% vs 8-wide set_pd). Two accumulators break the FP64
+    FMA latency chain for longer L1/L2-resident rows in general CSR workloads.
+  - 4-wide cleanup loop followed by explicit straight-line 0..3 scalar tail
+    (avoids GCC rolling scalar vmulsd/vaddsd loop observed when using an `if`
+    4-wide block; tail accumulates independently of hsum256_pd).
+  - Strictly unaligned loads (row_ptr[i] need not be 4-element aligned) and
+    overflow-safe bounds checks (end - j >= 8/4, never reads past end). Handles
+    nrows == 0, empty rows, and short rows (len < 4, len < 8) safely.
+  - Preconditions (for general reuse in Step 3 microbenchmarks):
+    1) x and y must not alias (SPMV_RESTRICT contract);
+    2) 0 <= row_ptr[i] <= row_ptr[i + 1] <= nnz for all 0 <= i < nrows;
+    3) 0 <= col_idx[k] < len(x) for all 0 <= k < nnz (gather sign-extends int32_t).
+  - Cleanly falls back to spmv_csr_scalar when AVX2 or FMA3 is unavailable
+    (SPMV_HAVE_AVX2_FMA handles GCC/Clang __AVX2__+__FMA__ and MSVC /arch:AVX2).
+*/
+inline void spmv_csr_avx2(
+    const CSRMatrix & csr,
+    const double * SPMV_RESTRICT x,
+    double * SPMV_RESTRICT y) {
+#if SPMV_HAVE_AVX2_FMA
+  const int64_t nrows = csr.nrows;
+  const int64_t * SPMV_RESTRICT row_ptr = csr.row_ptr;
+  const int32_t * SPMV_RESTRICT col_idx = csr.col_idx;
+  const double  * SPMV_RESTRICT values  = csr.values;
+
+  for (int64_t i = 0; i < nrows; ++i) {
+    const int64_t start = row_ptr[i];
+    const int64_t end   = row_ptr[i + 1];
+    int64_t j = start;
+    __m256d acc0 = _mm256_setzero_pd();
+    __m256d acc1 = _mm256_setzero_pd();
+
+    for (; end - j >= 8; j += 8) {
+      const __m128i idx0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(col_idx + j));
+      const __m256d x0   = _mm256_i32gather_pd(x, idx0, 8);
+      const __m256d v0   = _mm256_loadu_pd(values + j);
+      acc0 = _mm256_fmadd_pd(v0, x0, acc0);
+
+      const __m128i idx1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(col_idx + j + 4));
+      const __m256d x1   = _mm256_i32gather_pd(x, idx1, 8);
+      const __m256d v1   = _mm256_loadu_pd(values + j + 4);
+      acc1 = _mm256_fmadd_pd(v1, x1, acc1);
+    }
+
+    for (; end - j >= 4; j += 4) {
+      const __m128i idx0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(col_idx + j));
+      const __m256d x0   = _mm256_i32gather_pd(x, idx0, 8);
+      const __m256d v0   = _mm256_loadu_pd(values + j);
+      acc0 = _mm256_fmadd_pd(v0, x0, acc0);
+    }
+
+    double tail = 0.0;
+    const int64_t rem = end - j;
+    assert(rem >= 0 && rem < 4);
+    if (rem == 3) {
+      tail = (values[j] * x[col_idx[j]] + values[j + 1] * x[col_idx[j + 1]])
+           + values[j + 2] * x[col_idx[j + 2]];
+    } else if (rem == 2) {
+      tail = values[j] * x[col_idx[j]] + values[j + 1] * x[col_idx[j + 1]];
+    } else if (rem == 1) {
+      tail = values[j] * x[col_idx[j]];
+    }
+
+    y[i] = detail::hsum256_pd(_mm256_add_pd(acc0, acc1)) + tail;
+  }
+#else
+  spmv_csr_scalar(csr, x, y);
+#endif
 }
 
 } // namespace spmv_csr

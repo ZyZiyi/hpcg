@@ -68,8 +68,11 @@ int ComputeSPMV( const SparseMatrix & A, Vector & x, Vector & y) {
 #if HPCG_SPMV_VARIANT == 1
   spmv_csr::spmv_csr_scalar(*csr, x.values, y.values);
   return 0;
+#elif HPCG_SPMV_VARIANT == 2
+  spmv_csr::spmv_csr_avx2(*csr, x.values, y.values);
+  return 0;
 #else
-#error "Unsupported HPCG_SPMV_VARIANT value in Stage 1 (only 1 is implemented so far)."
+#error "Unsupported HPCG_SPMV_VARIANT value (only 1 and 2 are implemented so far)."
 #endif
 
 #else
