@@ -22,6 +22,7 @@ param(
     [switch]$NoDisableEcoQoS,
     [switch]$NoPinSingleThreadPCore,
     [string]$AffinityMaskHex = "",
+    [string]$PinPolicy = "",
     [int]$CooldownSec = 0
 )
 
@@ -136,6 +137,11 @@ if ($CooldownSec -lt 0) {
     throw "CooldownSec must be >= 0."
 }
 
+$NormalizedPinPolicy = $PinPolicy.Trim().ToLowerInvariant()
+if ($NormalizedPinPolicy -notin @("", "none", "pcore_phys", "pcore_smt", "compact")) {
+    throw "Invalid PinPolicy '$PinPolicy'. Expected: '', 'none', 'pcore_phys', 'pcore_smt', or 'compact'."
+}
+
 [int[]]$ThreadList = @($Threads -split "[,\s;]+" | Where-Object { $_ -ne "" } | ForEach-Object { [int]$_ })
 if ($ThreadList.Count -eq 0) {
     throw "Threads list cannot be empty (got '$Threads')."
@@ -244,6 +250,7 @@ $meta = [ordered]@{
     pin_single_thread_pcore = $PinSingleThreadPCore
     detected_pcore_mask     = $pCoreHex
     cpu_affinity_policy     = $affinityPolicyDesc
+    spmv_pin_policy         = if ($NormalizedPinPolicy -eq "") { "default" } else { $NormalizedPinPolicy }
     cooldown_sec            = $CooldownSec
     openmp_affinity_note    = "MinGW-w64 libgomp (winpthreads) does not support OMP_PROC_BIND/OMP_PLACES; unset to avoid ignored warnings. Hybrid-CPU stability uses Win32 SetProcessInformation(DisableEcoQoS) and dynamic P-core mask via GetLogicalProcessorInformationEx."
 }
@@ -255,15 +262,21 @@ Write-Host "=== Standardized HPCG Benchmark ==="
 Write-Host "Variant  : $Variant (commit $gitCommit on $gitBranch, dirty=$gitDirty)"
 Write-Host "Grid     : ${Nx}x${Ny}x${Nz} | --rt=${RuntimeSec}s | Repeats=$Repeats | Threads=$($ThreadList -join ',')"
 Write-Host "Power    : ac_plugged=$acPlugged | $powerScheme | overlay_ac='$overlayAc'"
-Write-Host "SchedCtl : DisableEcoQoS=$DisableEcoQoS | Affinity=$affinityPolicyDesc"
+Write-Host "SchedCtl : DisableEcoQoS=$DisableEcoQoS | Affinity=$affinityPolicyDesc | PinPolicy=$(if ($NormalizedPinPolicy -eq '') { 'default' } else { $NormalizedPinPolicy })"
 Write-Host "OutDir   : $ResolvedOutDir"
 
 # Save and sanitize OpenMP env vars (MinGW libgomp does not support affinity vars)
 $savedOmpThreads = $env:OMP_NUM_THREADS
 $savedOmpBind = $env:OMP_PROC_BIND
 $savedOmpPlaces = $env:OMP_PLACES
+$savedPinPolicy = $env:SPMV_PIN_POLICY
 Remove-Item Env:OMP_PROC_BIND -ErrorAction SilentlyContinue
 Remove-Item Env:OMP_PLACES -ErrorAction SilentlyContinue
+if ($NormalizedPinPolicy -ne "") {
+    $env:SPMV_PIN_POLICY = $NormalizedPinPolicy
+} else {
+    Remove-Item Env:SPMV_PIN_POLICY -ErrorAction SilentlyContinue
+}
 
 $SavedReportPaths = New-Object System.Collections.Generic.List[string]
 
@@ -344,6 +357,7 @@ try {
     if ($null -ne $savedOmpThreads) { $env:OMP_NUM_THREADS = $savedOmpThreads } else { Remove-Item Env:OMP_NUM_THREADS -ErrorAction SilentlyContinue }
     if ($null -ne $savedOmpBind) { $env:OMP_PROC_BIND = $savedOmpBind } else { Remove-Item Env:OMP_PROC_BIND -ErrorAction SilentlyContinue }
     if ($null -ne $savedOmpPlaces) { $env:OMP_PLACES = $savedOmpPlaces } else { Remove-Item Env:OMP_PLACES -ErrorAction SilentlyContinue }
+    if ($null -ne $savedPinPolicy) { $env:SPMV_PIN_POLICY = $savedPinPolicy } else { Remove-Item Env:SPMV_PIN_POLICY -ErrorAction SilentlyContinue }
 }
 
 & python $ParserPath `

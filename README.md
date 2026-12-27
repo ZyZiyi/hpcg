@@ -19,34 +19,34 @@
 ## 核心优化与评测路线（基础版 / 进阶版）
 
 - **核心改动位置**：
-  - `src/SpMV_CSR.hpp`：独立零依赖的可复用 CSR 容器与核函数库（64 字节对齐分配、`int64_t row_ptr` + `int32_t col_idx` + `double values`、`diag_pos` 对角线同步、以及分阶段 SpMV 核函数，供 HPCG 与 Step 3 独立微基准共用）。
-  - `src/OptimizeProblem.cpp` / `src/SparseMatrix.hpp`：将原生二级指针行存储转换为连续 CSR（保留原始矩阵供 `ComputeMG_ref`/`ComputeSYMGS_ref` 使用），在 `InitializeSparseMatrix` 初始化并在 `DeleteMatrix` 释放 `A.optimizationData`，在 `ReplaceMatrixDiagonal` 同步 CSR 对角元以保证 `TestCG` 严格正确，并在 `OptimizeProblemMemoryUse` 如实上报额外内存占用。
-  - `src/ComputeSPMV.cpp`：通过编译宏 `-DHPCG_SPMV_VARIANT=1..4` 切换多版本 SpMV 核函数（当前已完成阶段 1 `v1_csr` 标量 CSR 与阶段 2 `v2_csr_simd` AVX2+FMA3 向量化内核），保持 `A.isSpmvOptimized = true` 且全部通过 HPCG 4 项 V&V 验证。
+  - `src/SpMV_CSR.hpp`：独立零依赖的可复用 CSR 容器与核函数库（64 字节对齐分配、`int64_t row_ptr` + `int32_t col_idx` + `double values`、`diag_pos` 对角线同步、并行 First-Touch 构造、`nnz_splits` 按 NNZ 前缀和二分均分器、Win32 混合架构线程绑核工具 `pin_omp_threads`/`SPMV_PIN_POLICY`，以及 4 级渐进（阶段 1–3）全部 SpMV 核函数，供 HPCG 与 Step 3 独立微基准共用）。
+  - `src/OptimizeProblem.cpp` / `src/SparseMatrix.hpp`：将原生二级指针行存储转换为连续 CSR（保留原始矩阵供 `ComputeMG_ref`/`ComputeSYMGS_ref` 使用；`VARIANT >= 3` 启用 OpenMP 并行 First-Touch 构建并按 `SPMV_PIN_POLICY` 执行可选线程绑核；`VARIANT == 4` 预计算 `8 × max_threads` 组等 NNZ 分块），在 `InitializeSparseMatrix` 初始化并在 `DeleteMatrix` 释放 `A.optimizationData`，在 `ReplaceMatrixDiagonal` 同步 CSR 对角元以保证 `TestCG` 严格正确，并在 `OptimizeProblemMemoryUse` 如实上报额外内存占用。
+  - `src/ComputeSPMV.cpp`：通过编译宏 `-DHPCG_SPMV_VARIANT=1..4` 切换 4 级渐进 SpMV 核函数（`v1_csr` 标量 CSR → `v2_csr_simd` AVX2+FMA3 → `v3_csr_omp_static` OpenMP 静态行并行 → `v4_csr_omp_bal` 按 NNZ 分块动态负载均衡），保持 `A.isSpmvOptimized = true` 且全部通过 HPCG 4 项 V&V 验证。
 - **独立评测与复现脚本**：
-  - `scripts/build.ps1`：一键 CMake + Ninja + MinGW-w64 统一参数构建（支持 `-Variant v0_ref | v1_csr | ...` 与 `-Clean`，自动输出精确 SpMV 编译命令）。
-  - `scripts/test.ps1`：一键 V&V 正确性冒烟测试（`32×32×32`，`1T`/`4T` 核验全部 4 项 `PASSED`，按构建目录隔离临时工作目录）。
-  - `scripts/run_bench.ps1` & `scripts/parse_hpcg.py`：统一测法基准执行（内置 Windows 11 混合架构稳态控制：Win32 `SetProcessInformation` 关闭后台 EcoQoS、单线程动态绑定全部 P 核掩码 `GetLogicalProcessorInformationEx`、支持 `-CooldownSec`）、原始报告归档、4 项 V&V 校验及中位数/CV%/有效带宽/加速比自动汇总。
+  - `scripts/build.ps1`：一键 CMake + Ninja + MinGW-w64 统一参数构建（支持 `-Variant v0_ref | v1_csr | v2_csr_simd | v3_csr_omp_static | v4_csr_omp_bal` 与 `-Clean`，自动输出精确 SpMV 编译命令）。
+  - `scripts/test.ps1`：一键 V&V 正确性冒烟测试（`32×32×32`，默认 `1T`/`4T` 且支持 `-Threads "1,4,8,16,24"`，核验全部 4 项 `PASSED`，按构建目录隔离临时工作目录）。
+  - `scripts/run_bench.ps1` & `scripts/parse_hpcg.py`：统一测法基准执行（内置 Windows 11 混合架构稳态控制：Win32 `SetProcessInformation` 关闭后台 EcoQoS、单线程动态绑定全部 P 核掩码 `GetLogicalProcessorInformationEx`、支持 `-PinPolicy none|pcore_phys|pcore_smt|compact` 线程绑核消融与 `-CooldownSec`）、原始报告归档、4 项 V&V 校验及中位数/CV%/有效带宽/加速比自动汇总。
   - `bench/` & `scripts/plot.py`：独立多稀疏度 SpMV 微基准（带状 / 随机 / 长尾 / SuiteSparse 真实矩阵）、STREAM 带宽与 FP64 算力屋顶测试及自动画图脚本（Step 3 引入）。
 
-## 快速构建、验证与基线/阶段 1–2 复现（Windows PowerShell 5.1 + MinGW-w64）
+## 快速构建、验证与 Step 2 全阶段复现（Windows PowerShell 5.1 + MinGW-w64）
 
 ```powershell
-# 1. 一键构建（切换 -Variant v0_ref | v1_csr | v2_csr_simd；PowerShell 5.1 的 CMake -D 引号已自动处理）
-powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -Clean -Variant v2_csr_simd
+# 1. 一键构建（切换 -Variant v0_ref | v1_csr | v2_csr_simd | v3_csr_omp_static | v4_csr_omp_bal）
+powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -Clean -Variant v4_csr_omp_bal
 
-# 2. 一键 V&V 正确性快速校验（32x32x32，1T & 4T，核验 4/4 PASSED）
-powershell -ExecutionPolicy Bypass -File scripts/test.ps1
+# 2. 一键 V&V 正确性快速校验（32x32x32，覆盖单线程与多核线程梯度，核验 4/4 PASSED）
+powershell -ExecutionPolicy Bypass -File scripts/test.ps1 -Threads "1,4,8,16,24"
 
-# 3. 一键运行 104x104x104 统一受控评测（--rt=30，3 次重复，默认关闭 EcoQoS + 1T 绑全 P 核；可追加 -ArchiveDir 同步归档）
+# 3. 一键运行 104x104x104 统一受控评测（--rt=30，3 次重复，默认关闭 EcoQoS + 1T 绑全 P 核；可追加 -PinPolicy 与 -ArchiveDir）
 powershell -ExecutionPolicy Bypass -File scripts/run_bench.ps1 `
-  -Variant v2_csr_simd -Nx 104 -Ny 104 -Nz 104 -RuntimeSec 30 -Repeats 3 -Threads "1" -CooldownSec 5
+  -Variant v4_csr_omp_bal -Nx 104 -Ny 104 -Nz 104 -RuntimeSec 30 -Repeats 3 -Threads "1,8,16,24" -CooldownSec 5
 ```
 
 > 手动调用注意事项：`xhpcg.exe` 从当前工作目录读取 `hpcg.dat` 并写入结果；命令行传入 `nx ny nz` 时必须同时传入 `"--rt=<秒数>"`（否则静默进入 `quickPath`），且各维度须为 8 的倍数；PowerShell 5.1 中手动调 `cmake` 须给 `"-DCMAKE_POLICY_VERSION_MINIMUM=3.5"` 加引号；请确保 MinGW `bin/` 在 `PATH` 中。
 
 ## 已验证 HPCG 成绩（`104×104×104`，`--rt=30`，3 次重复中位数，受控统一测法）
 
-> 统一稳态测法：`DisableEcoQoS=True`、`1T` 动态绑定全部 8 个 P 核（本机 `0xFFFF`）、`MT` 全核、`CooldownSec=5`、AC 接电 + Windows 11 平衡电源方案（详见资料仓库 [`logs/step2_hpcg_opt/`](https://github.com/ZyZiyi/hpcg-docs/tree/main/logs/step2_hpcg_opt) 与 [`notes/decision_log.md`](https://github.com/ZyZiyi/hpcg-docs/blob/main/notes/decision_log.md) D-008、D-009）。
+> 统一稳态测法：`DisableEcoQoS=True`、`1T` 动态绑定全部 8 个 P 核（本机 `0xFFFF`）、`MT` 全核（`PinPolicy=default/none`）、`CooldownSec=5`、AC 接电 + Windows 11 平衡电源方案（详见资料仓库 [`logs/step2_hpcg_opt/`](https://github.com/ZyZiyi/hpcg-docs/tree/main/logs/step2_hpcg_opt)、[`logs/step2_pinning_ablation/`](https://github.com/ZyZiyi/hpcg-docs/tree/main/logs/step2_pinning_ablation) 与 [`notes/decision_log.md`](https://github.com/ZyZiyi/hpcg-docs/blob/main/notes/decision_log.md) D-008 ~ D-010）。
 
 | 配置 | 线程数 | SpMV GFLOP/s（中位数） | CV% | 单次耗时 (ms) | 有效带宽 CSR64 (GB/s) | 相对 `v0_ref_1T` 加速比 | V&V 状态 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -55,10 +55,22 @@ powershell -ExecutionPolicy Bypass -File scripts/run_bench.ps1 `
 | `v0_ref_16T`（原版多线程参考） | 16 | `5.4924` | `9.25%` | `10.85` | `35.44` | `2.258×` | 4/4 `PASSED` |
 | `v0_ref_24T`（原版多线程参考） | 24 | `5.9911` | `3.42%` | `9.95` | `38.66` | `2.463×` | 4/4 `PASSED` |
 | `v1_csr_1T`（阶段 1：标量 CSR） | 1 | `3.2578` | `3.56%` | `18.29` | `21.02` | `1.339×` | 4/4 `PASSED` |
-| **`v2_csr_simd_1T`（阶段 2：CSR + AVX2/FMA3）** | **1** | **`3.9070`** | **`0.83%`** | **`15.25`** | **`25.21`** | **`1.606×`** | **4/4 `PASSED`** |
+| `v2_csr_simd_1T`（阶段 2：CSR + AVX2/FMA3） | 1 | `3.9070` | `0.83%` | `15.25` | `25.21` | `1.606×` | 4/4 `PASSED` |
+| `v3_csr_omp_static_1T`（阶段 3：OpenMP 静态） | 1 | `3.8574` | `0.46%` | `15.45` | `24.89` | `1.586×` | 4/4 `PASSED` |
+| `v3_csr_omp_static_8T`（阶段 3：OpenMP 静态） | 8 | `9.0653` | `0.78%` | `6.57` | `58.50` | `3.727×` | 4/4 `PASSED` |
+| `v3_csr_omp_static_16T`（阶段 3：OpenMP 静态） | 16 | `9.2026` | `1.48%` | `6.47` | `59.38` | `3.783×` | 4/4 `PASSED` |
+| `v3_csr_omp_static_24T`（阶段 3：OpenMP 静态） | 24 | `9.5496` | `0.39%` | `6.24` | `61.62` | `3.926×` | 4/4 `PASSED` |
+| `v4_csr_omp_bal_1T`（阶段 3：NNZ 动态均衡） | 1 | `3.8186` | `0.67%` | `15.60` | `24.64` | `1.570×` | 4/4 `PASSED` |
+| `v4_csr_omp_bal_8T`（阶段 3：NNZ 动态均衡） | 8 | `10.0220` | `0.94%` | `5.95` | `64.67` | `4.120×` | 4/4 `PASSED` |
+| **`v4_csr_omp_bal_16T`（阶段 3：NNZ 动态均衡）** | **16** | **`10.4243`** | `5.04%` | **`5.72`** | **`67.27`** | **`4.286×`** | **4/4 `PASSED`** |
+| `v4_csr_omp_bal_24T`（阶段 3：NNZ 动态均衡） | 24 | `9.2530` | `1.28%` | `6.44` | `59.71` | `3.804×` | 4/4 `PASSED` |
 
-> - **阶段 1（`v1_csr`）**：通过在 `OptimizeProblem` 中构建 64 字节对齐连续 CSR 副本（保留原始数组供 `ComputeMG_ref`/`ComputeSYMGS_ref` 使用，额外占用 `0.37549 GB`，转换耗时 `0.083 s`），使 `ComputeSPMV` 绕过原版 `1,124,864` 行共 **225.0 万个**（`matrixValues`/`mtxIndL` 各 112.5 万个；加上 `mtxIndG` 共 337.5 万个）碎裂行级堆块与二级指针追踪，在不开启 SIMD 与多线程的前提下即带来 **+33.9%** 净加速（未改动对照组 `MG` 中位数偏差仅 `-2.3%`，按各轮 `SpMV/MG` 中位数计算的同频归一比值由 `1.0128` 提升至 `1.4124`，提升 **`1.395×`**），但随即触及单累加器 3 周期 `vaddsd` 延迟墙（`~3.40 GFLOP/s`）。
-> - **阶段 2（`v2_csr_simd`）**：经 Raptor Lake P 核两轮受控 A/B 实测选型，采用 **2 路累加器 8-wide 硬件 `vgatherdpd` + `vfmadd231pd` + 4-wide 清理 + 显式直通 0..3 尾项**（8-wide 主循环仅 12 条指令，保留非 AVX2/FMA 标量回退），彻底冲破 `~3.40 GFLOP/s` 标量延迟墙：单线程中位数跃升至 **`3.9070 GFLOP/s`**（`CV=0.83%`，`BW(CSR64)=25.21 GB/s`，相对 `v0_ref_1T` 加速 **`1.606×`**、相对 `v1_csr_1T` 再提速 **`1.199×`**；该批连续热态运行下未改动对照组 `MG` 偏低 `7%–9%`，导致受 `MG` 占 89% 主导的 HPCG 端到端总分为 `2.3322`，但同轮 `SpMV/MG` 中位数仍达 `1.7988`，较 `v0`/`v1` 提升 **`1.776×`** / **`1.274×`**，说明 raw `1.606×` 为保守下界），且单线程性能已逼近单核 DDR5 访存带宽平台，为阶段 3–4 多线程并行拉满多核通道带宽奠定基础。Step 1 未关闭 EcoQoS 的初始基线归档仍完整保留在资料仓库 [`logs/step1_baseline/`](https://github.com/ZyZiyi/hpcg-docs/tree/main/logs/step1_baseline)。
+> - **阶段 1（`v1_csr`）**：通过在 `OptimizeProblem` 中构建 64 字节对齐连续 CSR 副本（保留原始数组供 `ComputeMG_ref`/`ComputeSYMGS_ref` 使用，额外占用 `0.37549 GB`，转换耗时 `0.083 s`），使 `ComputeSPMV` 绕过原版 `1,124,864` 行共 **225.0 万个**（`matrixValues`/`mtxIndL` 各 112.5 万个；加上 `mtxIndG` 共 337.5 万个）碎裂行级堆块与二级指针追踪，在不开启 SIMD 与多线程的前提下即带来 **+33.9%** 净加速（未改动对照组 `MG` 中位数偏差仅 `-2.3%`，同频归一 `SpMV/MG` 提升 **`1.395×`**），但随即触及单累加器 3 周期 `vaddsd` 延迟墙（`~3.40 GFLOP/s`）。
+> - **阶段 2（`v2_csr_simd`）**：经 Raptor Lake P 核两轮受控 A/B 实测选型，采用 **2 路累加器 8-wide 硬件 `vgatherdpd` + `vfmadd231pd` + 4-wide 清理 + 显式直通 0..3 尾项**（8-wide 主循环仅 12 条指令，保留非 AVX2/FMA 标量回退），单线程中位数跃升至 **`3.9070 GFLOP/s`**（`CV=0.83%`，`BW(CSR64)=25.21 GB/s`，相对 `v0_ref_1T` 加速 **`1.606×`**、相对 `v1_csr_1T` 再提速 **`1.199×`**，同轮 `SpMV/MG` 较 `v0`/`v1` 提升 **`1.776×`** / **`1.274×`**）。
+> - **阶段 3（`v3_csr_omp_static` / `v4_csr_omp_bal` + 8P+8E 异构核绑核消融）**：
+>   1. **多线程扩展与并行 First-Touch 构建**：`v3_csr_omp_static` 在 OpenMP 并行函数内完整保留 12 指令双累加器 AVX2+FMA3 gather 主循环，并通过并行 First-Touch 将 `OptimizeProblem` 耗时由 `0.083–0.091 s` 压缩至 `0.022–0.026 s`（同变体 `1T/MT` 提速 **`3.3–4.1×`**）；在 8/16/24T 下稳定达到 `9.07 / 9.20 / 9.55 GFLOP/s`（`58.50 / 59.38 / 61.62 GB/s`，`CV <= 1.48%`），相对同线程 `v0_ref` 提速 **`1.59–1.68×`**。
+>   2. **按 NNZ 前缀和切分 + 动态任务窃取（`v4_csr_omp_bal`）**：按 NNZ 前缀和二分将矩阵均分为 `8 × max_threads` 个连续行块（额外开销仅 `~1 KB`，24T 下 `OptimizeProblemMemoryUse = 0.375491 GB`）并以 `schedule(dynamic, 1)` 调度，兼顾长尾稀疏矩阵与 8P+8E 异构核速度差；在 `8T` 达 **`10.0220 GFLOP/s`**（`64.67 GB/s`，`4.120×`，`CV=0.94%`），在 `16T` 达到全局峰值 **`10.4243 GFLOP/s`**（`5.72 ms/call`，有效带宽 **`67.27 GB/s`** = DDR5-5600 理论峰值 `89.6 GB/s` 的 **`75.1%`**，相对 `v0_ref_1T` 加速 **`4.286×`**、相对 `v0_ref_16T` 加速 **`1.898×`**、相对 `v0_ref_24T` 加速 **`1.740×`**）；24T 下受双通道带宽饱和、30 MB L3 共享争用与 192 块动态队列同步开销影响回落至 `9.2530 GFLOP/s`（但同频 `SpMV/MG = 3.8441` 仍高于 `v3_24T` 的 `3.7754`）。此时 SpMV 在整次 CG 迭代中占比已缩至 ~4%（未改动 `MG` 占 ~94%），依 Amdahl 定律端到端总分主要受 `MG` 锚定。
+>   3. **8P+8E 异构核 Win32 绑核消融（`logs/step2_pinning_ablation/`，27 轮 30s×3 正式归档）**：针对 MinGW `libgomp` 不支持 `OMP_PROC_BIND` 的限制，内置基于 Win32 `GetLogicalProcessorInformationEx` + `SetThreadAffinityMask` 的 `SPMV_PIN_POLICY` 工具。实测证实：当 `pcore_phys` 将 16 线程强制绑定到 8 个物理 P 核 + 8 个物理 E 核时，`v3` 静态划分因 P 核在屏障处苦等慢速 E 核而从 8P 的 `8.2798` 暴跌至 **`6.4860 GFLOP/s`**（`41.85 GB/s`，`SpMV/MG` 由 `3.45` 跌至 `2.52`）；而切换为 `v4` 按 NNZ 动态任务窃取后，同绑核下 `16T` 立即拉回至 **`9.1047 GFLOP/s`**（**`+40.4%`**，同频 `SpMV/MG` **`+50.0%`**），`24T` 由 `7.7202` 拉升至 **`10.0552 GFLOP/s`**（**`+30.2%`**）；同时对比可见，Windows 11 下开启 `DisableEcoQoS=True` 并将多线程交由 Intel Thread Director 动态调度（`PinPolicy=none`）搭配 `v4` 动态 NNZ 块，既避免了死绑单核遭遇 OS DPC/时钟中断导致的抖动（硬绑核 `CV` 达 `7%–16.5%`），又取得了最高稳态带宽（`67.27 GB/s`）。Step 1 初始历史基线归档仍完整保留在资料仓库 [`logs/step1_baseline/`](https://github.com/ZyZiyi/hpcg-docs/tree/main/logs/step1_baseline)。
 
 > 完整的实验指标公式、预热与采样规范、数据出处及许可证信息请参见资料仓库中的 [`docs/benchmark_spec.md`](https://github.com/ZyZiyi/hpcg-docs/blob/main/docs/benchmark_spec.md) 与 [`docs/data_sources.md`](https://github.com/ZyZiyi/hpcg-docs/blob/main/docs/data_sources.md)。
 

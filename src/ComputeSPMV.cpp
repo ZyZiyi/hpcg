@@ -71,8 +71,14 @@ int ComputeSPMV( const SparseMatrix & A, Vector & x, Vector & y) {
 #elif HPCG_SPMV_VARIANT == 2
   spmv_csr::spmv_csr_avx2(*csr, x.values, y.values);
   return 0;
+#elif HPCG_SPMV_VARIANT == 3
+  spmv_csr::spmv_csr_avx2_omp_static(*csr, x.values, y.values);
+  return 0;
+#elif HPCG_SPMV_VARIANT == 4
+  spmv_csr::spmv_csr_avx2_omp_nnz_dynamic(*csr, x.values, y.values, 8);
+  return 0;
 #else
-#error "Unsupported HPCG_SPMV_VARIANT value (only 1 and 2 are implemented so far)."
+#error "Unsupported HPCG_SPMV_VARIANT value (expected 1, 2, 3, or 4)."
 #endif
 
 #else
