@@ -43,7 +43,17 @@ def configure_style() -> None:
 
 def load_csv(path: Path) -> List[Dict[str, str]]:
     with path.open("r", encoding="utf-8", newline="") as f:
-        return list(csv.DictReader(f))
+        rows = list(csv.DictReader(f))
+    if not rows:
+        raise ValueError(f"Empty CSV: {path}")
+    for i, row in enumerate(rows, 2):
+        if "kernel" in row and row.get("verified") != "1":
+            raise ValueError(f"Unverified SpMV result: {path}:{i}")
+        if "variant" in row and (row.get("all_valid") != "True" or row.get("grid") != "104x104x104"):
+            raise ValueError(f"Expected valid 104^3 results: {path}:{i}")
+        if "max_rel_err" in row and not (0 <= float(row["max_rel_err"]) < 1e-12):
+            raise ValueError(f"Failed numerical check: {path}:{i}")
+    return rows
 
 
 def fval(row: Dict[str, str], key: str) -> float:
@@ -211,16 +221,19 @@ def plot_fig4_2(
     ax1.axhline(dram_nt, color="#8e44ad", linestyle="--", linewidth=1.2, alpha=0.85, label=f"STREAM 变体 无RFO 16T ({dram_nt:.1f})")
     ax1.axhline(dram_rfo, color="#7f8c8d", linestyle="-.", linewidth=1.1, alpha=0.85, label=f"STREAM 变体 标准 16T ({dram_rfo:.1f})")
 
+    band = dict(zip(ks_b4, bw_b4))
+    random = dict(zip(ks_r4, bw_r4))
+    sell = dict(zip(ks_bs, bw_bs))
     # Annotate x-vector cache residency transitions (nnz=20M -> x = 8 * 20M / k)
     ax1.axvline(16, color="#2980b9", linestyle=":", linewidth=1.0, alpha=0.55)
     ax1.text(17.2, 42.0, "x=10 MB\n(<30MB L3)", fontsize=7.8, color="#1f618d",
              bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none", alpha=0.82))
     ax1.axvline(128, color="#2980b9", linestyle=":", linewidth=1.0, alpha=0.55)
-    ax1.text(136, 40.0, "x=1.25 MB (入 L2)\nRandom 恢复至 97.8%", fontsize=7.8, color="#1f618d",
+    ax1.text(136, 40.0, f"x=1.25 MB (入 L2)\nRandom 恢复至 {random[128] / band[128]:.1%}", fontsize=7.8, color="#1f618d",
              bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none", alpha=0.82))
-    ax1.annotate("SELL-4 短行无规约\n67.3 GB/s (+8.0%)", xy=(4, 67.30), xytext=(6.2, 76.5),
+    ax1.annotate(f"SELL-4 短行无规约\n{sell[4]:.1f} GB/s ({sell[4] / band[4] - 1:+.1%})", xy=(4, round(sell[4], 2)), xytext=(6.2, 76.5),
                  arrowprops=dict(arrowstyle="->", color="#8e44ad", lw=1.0), fontsize=7.9, color="#6c3483")
-    ax1.annotate("x=40 MB > L3\n8× 缓存行浪费 (19.4 GB/s)", xy=(4, 19.42), xytext=(6.0, 9.0),
+    ax1.annotate(f"x=40 MB > L3\n8× 缓存行浪费 ({random[4]:.1f} GB/s)", xy=(4, random[4]), xytext=(6.0, 9.0),
                  arrowprops=dict(arrowstyle="->", color="#2980b9", lw=1.0), fontsize=7.8, color="#1f618d",
                  bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none", alpha=0.82))
 
@@ -321,14 +334,16 @@ def plot_fig4_3(
 
     # Plot 16T hard-pinned 8P+8E points
     ax1.scatter([16], [pin16_v3], color="#d35400", marker="X", s=85, zorder=5, label=f"硬绑 8P+8E 16T v3 ({pin16_v3:.1f})")
-    ax1.scatter([16], [pin16_v4], color="#8e44ad", marker="D", s=65, zorder=5, label=f"硬绑 8P+8E 16T v4 ({pin16_v4:.1f}, +57%)")
+    ax1.scatter([16], [pin16_v4], color="#8e44ad", marker="D", s=65, zorder=5, label=f"硬绑 8P+8E 16T v4 ({pin16_v4:.1f}, {pin16_v4 / pin16_v3 - 1:+.0%})")
     ax1.annotate("", xy=(16, pin16_v4 - 1.2), xytext=(16, pin16_v3 + 1.2),
                  arrowprops=dict(arrowstyle="->", color="#8e44ad", lw=1.4))
 
     ax1.axhline(dram_nt, color="#8e44ad", linestyle=":", linewidth=1.2, alpha=0.8)
     ax1.text(23.5, dram_nt + 1.2, f"NT-STREAM {dram_nt:.1f}", ha="right", fontsize=7.8, color="#6c3483")
-    ax1.annotate("单 P 核 (25.9 GB/s)\n= 4.5× 单 E 核 (5.7)\n> 8 E 核总和 (25.2)!",
-                 xy=(8, 25.15), xytext=(9.2, 10.5),
+    e = dict(zip(t_e_v4, bw_e_v4))
+    comparison = ">" if t1_v4 > e[8] else "≤"
+    ax1.annotate(f"单 P 核 ({t1_v4:.1f} GB/s)\n= {t1_v4 / e[1]:.1f}× 单 E 核 ({e[1]:.1f})\n{comparison} 8 E 核总和 ({e[8]:.1f})!",
+                 xy=(8, round(e[8], 2)), xytext=(9.2, 10.5),
                  arrowprops=dict(arrowstyle="->", color="#16a085", lw=1.1), fontsize=7.8, color="#0e6251",
                  bbox=dict(boxstyle="round,pad=0.25", fc="#e8f8f5", ec="#16a085", lw=0.7))
 
@@ -400,13 +415,15 @@ def plot_fig4_3(
                 ax2.text(bx, bv + 1.0, f"{bv:.1f}", ha="center", va="bottom", fontsize=6.7, rotation=90 if bv < 55 else 0, zorder=5)
 
     # Highlight key speedup callouts
-    ax2.text(0, 62.5, "1.95× vs static", ha="center", fontsize=8.0, fontweight="bold", color="#c0392b",
+    pl, pw, wiki = cases[0][1], cases[3][1], cases[4][1]
+    sell_label = "SELL-4 最佳" if pw[4] == max(pw) else "SELL-4"
+    ax2.text(0, 62.5, f"{pl[3] / pl[0]:.2f}× vs static", ha="center", fontsize=8.0, fontweight="bold", color="#c0392b",
              bbox=dict(boxstyle="round,pad=0.2", fc="#fdecea", ec="none"))
-    ax2.annotate("SELL-4 最佳: 73.9 GB/s\n(pad 1.007×)", xy=(3 + 2.0 * bw_w, 74.2), xytext=(3.05, 81.5),
+    ax2.annotate(f"{sell_label}: {pw[4]:.1f} GB/s\n(pad 1.007×)", xy=(3 + 2.0 * bw_w, round(pw[4], 1) + 0.3), xytext=(3.05, 81.5),
                  ha="center", arrowprops=dict(arrowstyle="->", color="#6c3483", lw=1.0),
                  fontsize=7.7, fontweight="bold", color="#6c3483",
                  bbox=dict(boxstyle="round,pad=0.18", fc="#f5eef8", ec="none"))
-    ax2.text(4, 37.5, "3.01× vs static!\n(SELL-4 pad=3.15×)", ha="center", fontsize=7.8, fontweight="bold", color="#c0392b",
+    ax2.text(4, 37.5, f"{wiki[3] / wiki[0]:.2f}× vs static!\n(SELL-4 pad=3.15×)", ha="center", fontsize=7.8, fontweight="bold", color="#c0392b",
              bbox=dict(boxstyle="round,pad=0.2", fc="#fdecea", ec="none"))
 
     ax2.axhline(dram_nt, color="#8e44ad", linestyle=":", linewidth=1.1, alpha=0.8, zorder=1)
@@ -470,7 +487,7 @@ def plot_fig4_4(
 
     # Shade SpMV AI region
     ax.axvspan(0.08, 0.175, color="#fdecea", alpha=0.45, zorder=0)
-    ax.text(0.12, 0.40, "SpMV CSR64 算术强度区\nAI ∈ [0.085, 0.166] FLOP/B\n(距多核脊点 45–87×，深度访存受限)",
+    ax.text(0.12, 0.40, f"SpMV CSR64 算术强度区\nAI ∈ [0.085, 0.166] FLOP/B\n(距多核脊点 {ridge_mt / 0.166:.0f}–{ridge_mt / 0.085:.0f}×，深度访存受限)",
             ha="center", va="bottom", fontsize=7.9, color="#922b21",
             bbox=dict(boxstyle="round,pad=0.22", fc="white", ec="#e6b0aa", alpha=0.94))
 
@@ -500,13 +517,13 @@ def plot_fig4_4(
     ax.scatter([p[1] for p in hpcg_pts], [p[2] for p in hpcg_pts], color="#e74c3c", marker="o", s=62, edgecolor="black", linewidth=0.7, zorder=7, label="HPCG 104³ 演进 (v0→v4)")
     ax.annotate("", xy=(hpcg_pts[-1][1], hpcg_pts[-1][2] * 0.94), xytext=(hpcg_pts[0][1], hpcg_pts[0][2] * 1.07),
                 arrowprops=dict(arrowstyle="->", color="#e74c3c", lw=1.3, alpha=0.65))
-    ax.annotate("HPCG v4_16T\n10.42 GF/s (95.9% NT屋顶)", xy=(hpcg_pts[-1][1], hpcg_pts[-1][2]), xytext=(0.48, 8.6),
+    ax.annotate(f"HPCG v4_16T\n{hpcg_pts[-1][2]:.2f} GF/s ({hpcg_pts[-1][2] / hpcg_pts[-1][1] / bw_dram_nt:.1%} NT屋顶)", xy=(hpcg_pts[-1][1], hpcg_pts[-1][2]), xytext=(0.48, 8.6),
                 arrowprops=dict(arrowstyle="->", color="#c0392b", lw=1.1), fontsize=8.0, fontweight="bold", color="#c0392b",
                 bbox=dict(boxstyle="round,pad=0.16", fc="white", ec="#f5b7b1", alpha=0.92), zorder=9)
-    ax.annotate("HPCG v0_1T (2.43 GF/s)", xy=(hpcg_pts[0][1], hpcg_pts[0][2]), xytext=(0.44, 1.95),
+    ax.annotate(f"HPCG v0_1T ({hpcg_pts[0][2]:.2f} GF/s)", xy=(hpcg_pts[0][1], hpcg_pts[0][2]), xytext=(0.44, 1.95),
                 arrowprops=dict(arrowstyle="->", color="#7f8c8d", lw=0.9), fontsize=7.7, color="#555555",
                 bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.88), zorder=9)
-    ax.annotate("v2_1T (3.91)", xy=(hpcg_pts[2][1], hpcg_pts[2][2]), xytext=(0.44, 3.65),
+    ax.annotate(f"v2_1T ({hpcg_pts[2][2]:.2f})", xy=(hpcg_pts[2][1], hpcg_pts[2][2]), xytext=(0.44, 3.65),
                 arrowprops=dict(arrowstyle="->", color="#e67e22", lw=0.9), fontsize=7.6, color="#a04000",
                 bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.88), zorder=9)
 
@@ -519,7 +536,7 @@ def plot_fig4_4(
              and ival(r, "k_avg") in (4, 16, 27, 64, 128)]
     ax.scatter([p[0] for p in b_pts], [p[1] for p in b_pts], color="#8e44ad", marker="^", s=58, edgecolor="black", linewidth=0.5, zorder=6, label="带状矩阵 16T (k=4,16,64,256)")
     ax.scatter([p[0] for p in r_pts], [p[1] for p in r_pts], color="#2980b9", marker="s", s=52, edgecolor="black", linewidth=0.5, zorder=6, label="随机矩阵 16T (k=4..128)")
-    ax.annotate("Random k=4 (2.16 GF/s, L3未命中)", xy=(r_pts[0][0], r_pts[0][1]), xytext=(0.26, 0.96),
+    ax.annotate(f"Random k=4 ({r_pts[0][1]:.2f} GF/s, L3未命中)", xy=(r_pts[0][0], r_pts[0][1]), xytext=(0.26, 0.96),
                 arrowprops=dict(arrowstyle="->", color="#2980b9", lw=0.9), fontsize=7.6, color="#1f618d",
                 bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none", alpha=0.90), zorder=9)
 
@@ -532,22 +549,23 @@ def plot_fig4_4(
     mtx_x = [fval(x, "ai_csr64") for x in (g3_v4, pw_s4, wt_st, wt_v4)]
     mtx_y = [fval(x, "gflops_median") for x in (g3_v4, pw_s4, wt_st, wt_v4)]
     ax.scatter(mtx_x, mtx_y, color="#27ae60", marker="D", s=62, edgecolor="black", linewidth=0.7, zorder=8, label="SuiteSparse 真实矩阵 (G3/pwtk/wiki-Talk)")
-    ax.annotate("wiki-Talk\nstatic→v4 (+3.01×)", xy=(mtx_x[3], mtx_y[3]), xytext=(0.053, 5.2),
+    ax.annotate(f"wiki-Talk\nstatic→v4 (+{fval(wt_v4, 'bw_csr64_gbs') / fval(wt_st, 'bw_csr64_gbs'):.2f}×)", xy=(mtx_x[3], mtx_y[3]), xytext=(0.053, 5.2),
                 arrowprops=dict(arrowstyle="->", color="#1e8449", lw=1.0), fontsize=7.6, color="#145a32",
                 bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none", alpha=0.90), zorder=9)
     ax.annotate("", xy=(mtx_x[3], mtx_y[3] * 0.90), xytext=(mtx_x[2], mtx_y[2] * 1.12),
                 arrowprops=dict(arrowstyle="->", color="#27ae60", lw=1.2))
-    ax.annotate("pwtk SELL-4 (11.87)", xy=(mtx_x[1], mtx_y[1]), xytext=(0.45, 22.0),
+    ax.annotate(f"pwtk SELL-4 ({mtx_y[1]:.2f})", xy=(mtx_x[1], mtx_y[1]), xytext=(0.45, 22.0),
                 arrowprops=dict(arrowstyle="->", color="#1e8449", lw=0.95), fontsize=7.8, color="#145a32",
                 bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none", alpha=0.90), zorder=9)
-    ax.annotate("G3_circuit (7.59)", xy=(mtx_x[0], mtx_y[0]), xytext=(0.053, 15.0),
+    ax.annotate(f"G3_circuit ({mtx_y[0]:.2f})", xy=(mtx_x[0], mtx_y[0]), xytext=(0.053, 15.0),
                 arrowprops=dict(arrowstyle="->", color="#1e8449", lw=0.9), fontsize=7.6, color="#145a32",
                 bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none", alpha=0.90), zorder=9)
 
     # 4) L3-resident SpMV point from ws_sweep (25 MB banded 16T)
     ws_l3 = next(r for r in ws_sweep if r["pattern"] == "banded" and ival(r, "threads") == 16 and r["kernel"] == "v4_omp_nnz_dyn" and abs(fval(r, "working_set_mb") - 25.166) < 1.0)
-    ax.scatter([fval(ws_l3, "ai_csr64")], [fval(ws_l3, "gflops_median")], color="#1abc9c", marker="*", s=145, edgecolor="black", linewidth=0.7, zorder=8, label="L3 驻留 SpMV (25 MB, 17.0 GF/s)")
-    ax.annotate("L3 驻留 SpMV (25 MB)\n17.00 GF/s (突破 DRAM 屋顶)", xy=(fval(ws_l3, "ai_csr64"), fval(ws_l3, "gflops_median")),
+    ws_gf = fval(ws_l3, "gflops_median")
+    ax.scatter([fval(ws_l3, "ai_csr64")], [fval(ws_l3, "gflops_median")], color="#1abc9c", marker="*", s=145, edgecolor="black", linewidth=0.7, zorder=8, label=f"L3 驻留 SpMV (25 MB, {ws_gf:.1f} GF/s)")
+    ax.annotate(f"L3 驻留 SpMV (25 MB)\n{ws_gf:.2f} GF/s (突破 DRAM 屋顶)", xy=(fval(ws_l3, "ai_csr64"), fval(ws_l3, "gflops_median")),
                 xytext=(0.056, 46.0), arrowprops=dict(arrowstyle="->", color="#117864", lw=1.0), fontsize=7.8, color="#0e6251",
                 bbox=dict(boxstyle="round,pad=0.16", fc="white", ec="#a3e4d7", alpha=0.92), zorder=9)
 
@@ -605,9 +623,9 @@ def plot_fig4_5(cpi: List[Dict[str, str]], fp64_peak: List[Dict[str, str]], out_
     ax1.legend(loc="upper left", fontsize=8.3, framealpha=0.92)
 
     # Right panel: Iron Law Effective CPI (Core Cycles / Static IC per NNZ)
-    # Exact executed static IC/NNZ from g++ -S (build_bench/asm/spmv_bench.s, k=27 = 3*8 + 3):
-    # v1_scalar (.L1118/.L1117): 7 inner + 9/27 outer = 7.333 inst/NNZ
-    # v2_avx2   (.L3133/.L3127/.L3548/.L3131, 4-wide skipped since 27%8=3):
+    # Static instruction model for the archived GCC 16.1 build, k=27 = 3*8 + 3.
+    # v1_scalar: 7 inner + 9/27 outer = 7.333 inst/NNZ
+    # v2_avx2: 4-wide skipped since 27%8=3. Recheck codegen after compiler changes.
     #           (8 + 3*13 + 2 + 2 + 10 + 11) / 27 = 72 / 27 = 2.667 inst/NNZ (2.75x / -63.6% IC)
     ic_v1 = 7.0 + 9.0 / 27.0
     ic_v2 = 72.0 / 27.0
@@ -622,7 +640,7 @@ def plot_fig4_5(cpi: List[Dict[str, str]], fp64_peak: List[Dict[str, str]], out_
     for b, v in zip(b2, cpi_v2):
         ax2.text(b.get_x() + b.get_width() / 2.0, v + 0.06, f"{v:.2f}", ha="center", va="bottom", fontsize=8.0, fontweight="bold")
 
-    ax2.annotate("随机访存 DRAM 停顿主导：\nCPI 暴涨 6.8× (0.41→2.80)\n抵消 SIMD 指令缩减红利",
+    ax2.annotate(f"随机访存 DRAM 停顿主导：\nCPI 暴涨 {cpi_v2[3] / cpi_v2[0]:.1f}× ({cpi_v2[0]:.2f}→{cpi_v2[3]:.2f})\n抵消 SIMD 指令缩减红利",
                  xy=(3 + w2 / 2, cpi_v2[3]), xytext=(1.25, 2.45),
                  arrowprops=dict(arrowstyle="->", color="#c0392b", lw=1.1), fontsize=8.0, color="#922b21",
                  bbox=dict(boxstyle="round,pad=0.25", fc="#fdecea", ec="#e6b0aa"))
@@ -641,10 +659,11 @@ def plot_fig4_5(cpi: List[Dict[str, str]], fp64_peak: List[Dict[str, str]], out_
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate Step 2 & Step 3 report figures.")
-    parser.add_argument("--step2-dir", type=Path, default=Path(r"E:\hpcg-docs\logs\step2_hpcg_opt"))
-    parser.add_argument("--pin-dir", type=Path, default=Path(r"E:\hpcg-docs\logs\step2_pinning_ablation"))
-    parser.add_argument("--step3-dir", type=Path, default=Path(r"E:\hpcg-docs\logs\step3_microbench"))
-    parser.add_argument("--out-dir", type=Path, default=Path(r"E:\hpcg-docs\report\figures"))
+    docs = Path(__file__).resolve().parents[2] / "hpcg-docs"
+    parser.add_argument("--step2-dir", type=Path, default=docs / "logs/step2_hpcg_opt")
+    parser.add_argument("--pin-dir", type=Path, default=docs / "logs/step2_pinning_ablation")
+    parser.add_argument("--step3-dir", type=Path, default=docs / "logs/step3_microbench")
+    parser.add_argument("--out-dir", type=Path, default=docs / "report/figures")
     args = parser.parse_args()
 
     configure_style()

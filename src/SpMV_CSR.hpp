@@ -574,6 +574,9 @@ inline bool fill_csr_row(
   const double  * const cur_vals = mtx_vals[i];
   const double  * const cur_diag = track_diag ? mtx_diag[i] : nullptr;
   const int64_t row_len = end - start;
+  if (row_len > 0 && (!cur_inds || !cur_vals)) {
+    return false;
+  }
 
   int64_t found_diag = -1;
   for (int64_t j = 0; j < row_len; ++j) {
@@ -589,7 +592,9 @@ inline bool fill_csr_row(
     }
   }
   if (track_diag) {
-    assert(cur_diag == nullptr || found_diag >= 0);
+    if (cur_diag != nullptr && found_diag < 0) {
+      return false;
+    }
     diag_pos[i] = found_diag;
   }
   return true;

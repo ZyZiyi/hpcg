@@ -264,17 +264,11 @@ inline spmv_csr::CSRMatrix * read_mtx_to_csr(const std::string & filepath, std::
   coo.reserve(reserve_est);
   std::vector<int64_t> raw_deg(static_cast<size_t>(nrows), 0);
 
-  char line_buf[512];
   int64_t read_entries = 0;
-  while (std::fgets(line_buf, static_cast<int>(sizeof(line_buf)), fp) != nullptr) {
-    const char * p = line_buf;
+  while (mtx_detail::read_full_line(fp, line)) {
+    const char * p = line.c_str();
     while (*p != '\0' && std::isspace(static_cast<unsigned char>(*p))) ++p;
     if (*p == '\0' || *p == '%') {
-      // Handle comment lines longer than sizeof(line_buf)
-      if (std::strchr(line_buf, '\n') == nullptr) {
-        int ch = 0;
-        while ((ch = std::fgetc(fp)) != EOF && ch != '\n') {}
-      }
       continue;
     }
 
@@ -317,6 +311,12 @@ inline spmv_csr::CSRMatrix * read_mtx_to_csr(const std::string & filepath, std::
       val = static_cast<double>(iv);
     }
 
+    if (!mtx_detail::is_blank_line(endp)) {
+      return fail("Unexpected trailing data in Matrix Market entry.");
+    }
+    if (skind == SymKind::SkewSymmetric && r1 == c1 && val != 0.0) {
+      return fail("Skew-symmetric matrix has a nonzero diagonal.");
+    }
     const int32_t r = static_cast<int32_t>(r1 - 1);
     const int32_t c = static_cast<int32_t>(c1 - 1);
     coo.push_back({r, c, val});
@@ -333,6 +333,7 @@ inline spmv_csr::CSRMatrix * read_mtx_to_csr(const std::string & filepath, std::
     }
     ++read_entries;
   }
+  if (std::ferror(fp)) return fail("I/O error reading Matrix Market data.");
   std::fclose(fp);
 
   if (read_entries != declared_nnz) {
@@ -363,8 +364,9 @@ inline spmv_csr::CSRMatrix * read_mtx_to_csr(const std::string & filepath, std::
 
   // Sort each row by ascending col_idx and sum any duplicate (r, c) entries
   std::vector<int64_t> final_deg(static_cast<size_t>(nrows), 0);
+  int overflow = 0;
 #ifdef _OPENMP
-  #pragma omp parallel for schedule(static)
+  #pragma omp parallel for schedule(static) reduction(|:overflow)
 #endif
   for (int64_t i = 0; i < nrows; ++i) {
     const int64_t start = tmp_ptr[static_cast<size_t>(i)];
@@ -382,6 +384,7 @@ inline spmv_csr::CSRMatrix * read_mtx_to_csr(const std::string & filepath, std::
     for (int64_t k = 0; k < end - start; ++k) {
       if (out > 0 && row_begin[out - 1].c == row_begin[k].c) {
         row_begin[out - 1].v += row_begin[k].v;
+        if (!std::isfinite(row_begin[out - 1].v)) overflow = 1;
       } else {
         row_begin[out++] = row_begin[k];
       }
@@ -389,6 +392,10 @@ inline spmv_csr::CSRMatrix * read_mtx_to_csr(const std::string & filepath, std::
     final_deg[static_cast<size_t>(i)] = out;
   }
 
+  if (overflow) {
+    err = "Non-finite sum of duplicate Matrix Market entries.";
+    return nullptr;
+  }
   int64_t final_nnz = 0;
   for (int64_t i = 0; i < nrows; ++i) {
     final_nnz += final_deg[static_cast<size_t>(i)];

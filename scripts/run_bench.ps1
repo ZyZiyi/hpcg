@@ -9,7 +9,7 @@
 [CmdletBinding()]
 param(
     [string]$BuildDir = "build",
-    [string]$Variant = "v0_ref",
+    [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$Variant = "v0_ref",
     [int]$Nx = 104,
     [int]$Ny = 104,
     [int]$Nz = 104,
@@ -179,6 +179,26 @@ foreach ($tool in @("python", "git", "g++")) {
 if (-not (Test-Path $ExePath)) {
     throw "Executable not found: $ExePath. Run scripts/build.ps1 first."
 }
+if (($ThreadList | Sort-Object -Unique | Measure-Object).Count -ne $ThreadList.Count) {
+    throw "Duplicate thread counts would overwrite raw reports."
+}
+$compileCmd = ""
+$compileDb = Join-Path $ResolvedBuildDir "compile_commands.json"
+if (Test-Path -LiteralPath $compileDb) {
+    $entries = Get-Content -Raw -Encoding UTF8 -LiteralPath $compileDb | ConvertFrom-Json
+    $spmvEntry = $entries | Where-Object { $_.file -like "*ComputeSPMV.cpp" } | Select-Object -First 1
+    if ($spmvEntry) { $compileCmd = $spmvEntry.command }
+}
+if ($Variant -match '^v([0-4])_') {
+    $requested = [int]$Matches[1]
+    $compiled = if ($compileCmd -match '-DHPCG_SPMV_VARIANT=(\d+)\b') { [int]$Matches[1] } else { 0 }
+    if (-not $compileCmd -or $compiled -ne $requested) {
+        throw "Cannot verify $Variant in $compileDb. Rebuild the matching variant first."
+    }
+}
+if ($Variant -match '^v[34]_pin_(.+)$' -and $Matches[1] -ne $NormalizedPinPolicy) {
+    throw "Variant label '$Variant' does not match PinPolicy '$NormalizedPinPolicy'."
+}
 
 $RawReportsDir = Join-Path $ResolvedOutDir "raw_reports"
 $ScratchDir = Join-Path $ResolvedOutDir "scratch"
@@ -194,11 +214,11 @@ if ($AppendToExistingCsv -and (Test-Path $RawCsvPath)) {
             [int]$_.nz -eq $Nz -and [int]$_.runtime_arg_sec -eq $RuntimeSec -and [int]$_.threads -eq $t
         }
         if ($dup) {
-            Write-Warning "Existing rows already present in $RawCsvPath for variant=$Variant grid=${Nx}x${Ny}x${Nz} rt=$RuntimeSec threads=$t; appending will add extra samples."
+            throw "Duplicate run for $Variant at ${t}T would overwrite reports. Use a fresh OutDir."
         }
     }
 } elseif ((-not $AppendToExistingCsv) -and (Test-Path $RawCsvPath)) {
-    Remove-Item -Force $RawCsvPath
+    Remove-Item -LiteralPath $RawCsvPath -Force
 }
 
 # Collect reproducible metadata
@@ -209,18 +229,15 @@ $gitStatusShort = @(& git -C $RepoRoot status --short)
 $gitDirty = ($gitStatusShort.Count -gt 0)
 $gppVer = ((& g++ --version | Select-Object -First 1) -join "").Trim()
 $powerScheme = ((& powercfg /getactivescheme) -join " ").Trim()
-$battery = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
-$acPlugged = if ($battery) { ($battery.BatteryStatus -eq 2) } else { $true }
+$acPlugged = $null
+try {
+    $battery = Get-CimInstance Win32_Battery -ErrorAction Stop | Select-Object -First 1
+    if ($battery) { $acPlugged = ($battery.BatteryStatus -eq 2) }
+} catch {
+    Write-Warning "Battery status unavailable. Recording ac_plugged=null."
+}
 $powerReg = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes" -ErrorAction SilentlyContinue
 $overlayAc = if ($powerReg -and $powerReg.ActiveOverlayAcPowerScheme) { [string]$powerReg.ActiveOverlayAcPowerScheme } else { "" }
-
-$compileCmd = ""
-$compileDb = Join-Path $ResolvedBuildDir "compile_commands.json"
-if (Test-Path $compileDb) {
-    $entries = Get-Content -Raw -Encoding UTF8 $compileDb | ConvertFrom-Json
-    $spmvEntry = $entries | Where-Object { $_.file -like "*ComputeSPMV.cpp" } | Select-Object -First 1
-    if ($spmvEntry) { $compileCmd = $spmvEntry.command }
-}
 
 $pCoreHex = "0x" + $DetectedPCoreMask.ToString("X")
 $affinityPolicyDesc = if ($ExplicitAffinityMask -ne [UInt64]0) {
@@ -284,8 +301,8 @@ try {
     foreach ($t in $ThreadList) {
         for ($r = 1; $r -le $Repeats; $r++) {
             $runSubDir = Join-Path $ScratchDir ("${Variant}_t${t}_r${r}")
-            if (Test-Path $runSubDir) {
-                Remove-Item -Recurse -Force $runSubDir
+            if (Test-Path -LiteralPath $runSubDir) {
+                $runSubDir += "_" + [guid]::NewGuid().ToString("N")
             }
             New-Item -ItemType Directory -Force -Path $runSubDir | Out-Null
 
@@ -337,6 +354,7 @@ try {
             & python $ParserPath `
                 --report $savedPath `
                 --check-vv `
+                --expect-threads $t --expect-grid $Nx $Ny $Nz `
                 --append-csv $RawCsvPath `
                 --timestamp $ts `
                 --variant $Variant `

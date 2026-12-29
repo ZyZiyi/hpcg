@@ -26,16 +26,6 @@ if (-not (Get-Command "g++" -ErrorAction SilentlyContinue)) {
 
 $gppVer = ((& g++ --version | Select-Object -First 1) -join "").Trim()
 
-if ($Clean -and (Test-Path $ResolvedOutDir)) {
-    $normRepo = [System.IO.Path]::GetFullPath($RepoRoot).TrimEnd('\', '/')
-    $normOut = [System.IO.Path]::GetFullPath($ResolvedOutDir).TrimEnd('\', '/')
-    $rootDrive = [System.IO.Path]::GetPathRoot($normOut).TrimEnd('\', '/')
-    if ($normOut -ieq $normRepo -or $normOut -ieq $rootDrive) {
-        throw "Refusing to clean unsafe OutDir '$ResolvedOutDir'."
-    }
-    Remove-Item -Recurse -Force $ResolvedOutDir
-}
-
 New-Item -ItemType Directory -Force -Path $ResolvedOutDir | Out-Null
 
 $CommonFlags = @("-O3", "-march=native", "-fopenmp", "-DNDEBUG", "-Wall", "-Wextra", "-Werror", "-std=c++17")
@@ -44,6 +34,17 @@ $Targets = @(
     @{ Name = "fp64_peak";    Src = (Join-Path $BenchDir "fp64_peak.cpp");    Exe = (Join-Path $ResolvedOutDir "fp64_peak.exe") },
     @{ Name = "spmv_bench";   Src = (Join-Path $BenchDir "spmv_bench.cpp");   Exe = (Join-Path $ResolvedOutDir "spmv_bench.exe") }
 )
+
+if ($Clean) {
+    # This directory can also hold an independently compiled official STREAM.
+    foreach ($t in $Targets) {
+        foreach ($file in @($t.Exe, (Join-Path $ResolvedOutDir ("asm\" + $t.Name + ".s")))) {
+            if (Test-Path -LiteralPath $file -PathType Leaf) {
+                Remove-Item -LiteralPath $file -Force
+            }
+        }
+    }
+}
 
 Write-Host "=== Step 3 Microbenchmark Build ==="
 Write-Host "Compiler : $gppVer"
@@ -168,6 +169,14 @@ if ($CheckAsm) {
     $csrFmaCount = ([regex]::Matches($spText, '\bvfmadd231pd\b')).Count
     if ($csrGatherCount -lt 2 -or $csrFmaCount -lt 2) {
         throw "ASM check failed: spmv_bench.s missing expected vgatherdpd ($csrGatherCount) / vfmadd231pd ($csrFmaCount)."
+    }
+
+    # A whole-file count alone could pass using only the SELL-4 instructions.
+    foreach ($kernel in @('spmv_csr_avx2_omp_static', 'spmv_csr_avx2_omp_nnz_dynamic')) {
+        $body = (Get-AsmFunctionBlock -Lines $spLines -Pattern ($kernel + '.*omp_fn')) -join "`n"
+        if ($body -notmatch '\bvgatherdpd\b' -or $body -notmatch '\bvfmadd231pd\b') {
+            throw "ASM check failed: $kernel missing vgatherdpd or vfmadd231pd."
+        }
     }
 
     # Check SELL-4 OpenMP outlined functions specifically

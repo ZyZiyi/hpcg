@@ -325,6 +325,31 @@ inline ProcessControlResult apply_bench_process_controls(
   return out;
 }
 
+// Check the actual team after applying process affinity, before any timed region.
+inline bool verify_bench_configuration(int requested, uint64_t mask, const ProcessControlResult & ctl) {
+  if (mask && ctl.effective_affinity_mask != mask) {
+    std::fprintf(stderr, "Requested process affinity was not applied.\n");
+    return false;
+  }
+  int actual = 1;
+#ifdef _OPENMP
+  if (omp_get_dynamic()) {
+    std::fprintf(stderr, "Benchmark requires fixed teams. Set OMP_DYNAMIC=FALSE.\n");
+    return false;
+  }
+  #pragma omp parallel
+  {
+    #pragma omp single
+    { actual = omp_get_num_threads(); }
+  }
+#endif
+  if (actual != requested) {
+    std::fprintf(stderr, "Requested %d threads, got %d. Check OMP_THREAD_LIMIT.\n", requested, actual);
+    return false;
+  }
+  return true;
+}
+
 inline std::string format_hex_mask(uint64_t mask) {
   std::ostringstream oss;
   oss << "0x" << std::uppercase << std::hex << mask;

@@ -431,6 +431,12 @@ bool parse_byte_size(const std::string & s, double & out_bytes) {
   return true;
 }
 
+// Synthetic matrices are square and store column indices in int32_t.
+bool valid_shape(int64_t k, int64_t target_nnz) {
+  constexpr int64_t limit = (std::numeric_limits<int32_t>::max)();
+  return k > 0 && k < limit && target_nnz / k <= limit;
+}
+
 bool parse_args(int argc, char ** argv, Options & opt) {
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -458,7 +464,7 @@ bool parse_args(int argc, char ** argv, Options & opt) {
       opt.k_list_str = v;
     } else if (a == "--k") {
       const char * v = need_val("--k");
-      if (!v || !parse_i64(v, opt.k_fixed) || opt.k_fixed < 1) return false;
+      if (!v || !parse_i64(v, opt.k_fixed) || !valid_shape(opt.k_fixed, 1)) return false;
     } else if (a == "--ws-list") {
       const char * v = need_val("--ws-list");
       if (!v) return false;
@@ -494,12 +500,12 @@ bool parse_args(int argc, char ** argv, Options & opt) {
     } else if (a == "--warmup") {
       int64_t w = 0;
       const char * v = need_val("--warmup");
-      if (!v || !parse_i64(v, w) || w < 0) return false;
+      if (!v || !parse_i64(v, w) || w < 0 || w > (std::numeric_limits<int>::max)()) return false;
       opt.warmup = static_cast<int>(w);
     } else if (a == "--samples") {
       int64_t s = 0;
       const char * v = need_val("--samples");
-      if (!v || !parse_i64(v, s) || s < 1) return false;
+      if (!v || !parse_i64(v, s) || s < 1 || s > (std::numeric_limits<int>::max)()) return false;
       opt.samples = static_cast<int>(s);
     } else if (a == "--target-ms") {
       const char * v = need_val("--target-ms");
@@ -527,6 +533,10 @@ bool parse_args(int argc, char ** argv, Options & opt) {
   }
   if (opt.pattern != "banded" && opt.pattern != "random" && opt.pattern != "both") {
     std::fprintf(stderr, "Invalid --pattern '%s'\n", opt.pattern.c_str());
+    return false;
+  }
+  if (opt.mode == "scaling" && !valid_shape(opt.k_fixed, opt.target_nnz)) {
+    std::fprintf(stderr, "Synthetic matrix exceeds int32_t index limit.\n");
     return false;
   }
   if (opt.mode == "mtx" && opt.mtx_path.empty()) {
@@ -664,12 +674,14 @@ bool benchmark_matrix(
   }
 
   bool all_ok = true;
+  bool ran_kernel = false;
 
   for (const auto & kname : kernels) {
     if ((kname == "v5_sell4_static" || kname == "v5_sell4_dyn") && !sell4) {
       continue;
     }
 
+    ran_kernel = true;
     double pad_ratio = 1.0;
     if (kname == "v5_sell4_static" || kname == "v5_sell4_dyn") {
       pad_ratio = sell4->padding_ratio;
@@ -704,8 +716,8 @@ bool benchmark_matrix(
       }
     };
 
-    // Strict verification pass before timing (freshly zeroed y)
-    for (int64_t i = 0; i < csr.nrows; ++i) y[i] = 0.0;
+    // A missing store must fail verification even for an empty row.
+    std::fill_n(y, csr.nrows, std::numeric_limits<double>::quiet_NaN());
     dispatch();
     const double max_rel_err = (csr.nrows > 0) ? compute_max_rel_err(y, y_ref, csr.nrows) : 0.0;
     const bool verified = (max_rel_err < 1e-12);
@@ -819,7 +831,7 @@ bool benchmark_matrix(
   spmv_csr::aligned_free_64(x);
   spmv_csr::aligned_free_64(y);
   spmv_csr::aligned_free_64(y_ref);
-  return all_ok;
+  return all_ok && ran_kernel;
 }
 
 std::vector<std::string> pattern_list(const std::string & pattern) {
@@ -878,10 +890,12 @@ int main(int argc, char ** argv) {
 
   const bench::ProcessControlResult ctl =
       bench::apply_bench_process_controls(opt.disable_eco, explicit_mask, opt.pcore_1t_auto);
+  if (!bench::verify_bench_configuration(opt.threads, explicit_mask, ctl)) return 1;
   if (pin_policy != spmv_csr::PinPolicy::None) {
     const int rc = spmv_csr::pin_omp_threads(pin_policy);
-    if (rc < 0) {
-      std::fprintf(stderr, "Warning: pin_omp_threads(%s) failed\n", spmv_csr::pin_policy_name(pin_policy));
+    if (rc != opt.threads) {
+      std::fprintf(stderr, "pin_omp_threads(%s) failed or unsupported\n", spmv_csr::pin_policy_name(pin_policy));
+      return 1;
     }
   }
 
@@ -914,7 +928,7 @@ int main(int argc, char ** argv) {
     }
     for (const auto & kt : k_tokens) {
       int64_t k = 0;
-      if (!parse_i64(kt.c_str(), k) || k < 1) {
+      if (!parse_i64(kt.c_str(), k) || !valid_shape(k, opt.target_nnz)) {
         std::fprintf(stderr, "Invalid k value '%s'\n", kt.c_str());
         return 1;
       }
@@ -951,6 +965,10 @@ int main(int argc, char ** argv) {
         return 1;
       }
       const double bytes_per_row = 12.0 * static_cast<double>(k) + 24.0;
+      if (!(target_bytes / bytes_per_row <= (std::numeric_limits<int32_t>::max)())) {
+        std::fprintf(stderr, "Working set exceeds int32_t index limit.\n");
+        return 1;
+      }
       const int64_t nrows = std::max<int64_t>(k + 1, static_cast<int64_t>(std::llround(target_bytes / bytes_per_row)));
       const int64_t target_nnz = nrows * k;
       for (const auto & pat : pattern_list(opt.pattern)) {
@@ -983,6 +1001,10 @@ int main(int argc, char ** argv) {
         return 1;
       }
       const double bytes_per_row = 12.0 * static_cast<double>(k) + 24.0;
+      if (!(target_bytes / bytes_per_row <= (std::numeric_limits<int32_t>::max)())) {
+        std::fprintf(stderr, "Working set exceeds int32_t index limit.\n");
+        return 1;
+      }
       const int64_t nrows = std::max<int64_t>(k + 1, static_cast<int64_t>(std::llround(target_bytes / bytes_per_row)));
       const int64_t target_nnz = nrows * k;
       for (const auto & pat : pattern_list(opt.pattern)) {

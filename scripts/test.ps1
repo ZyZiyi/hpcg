@@ -79,8 +79,8 @@ Write-Host "=== HPCG V&V Correctness Test (${Nx}x${Ny}x${Nz}, --rt=${RuntimeSec}
 try {
     foreach ($t in $ThreadList) {
         $runDir = Join-Path $ResolvedWorkDir ("t" + $t)
-        if (Test-Path $runDir) {
-            Remove-Item -Recurse -Force $runDir
+        if (Test-Path -LiteralPath $runDir) {
+            $runDir = Join-Path $ResolvedWorkDir ("t" + $t + "_" + [guid]::NewGuid().ToString("N"))
         }
         New-Item -ItemType Directory -Force -Path $runDir | Out-Null
 
@@ -104,7 +104,7 @@ try {
             throw "No HPCG-Benchmark_*.txt generated in $runDir."
         }
 
-        & python $ParserPath --report $report.FullName --check-vv
+        & python $ParserPath --report $report.FullName --check-vv --expect-threads $t --expect-grid $Nx $Ny $Nz
         if ($LASTEXITCODE -ne 0) {
             throw "V&V check FAILED for threads=$t (see $($report.FullName))."
         }

@@ -52,15 +52,31 @@ $variantMacro = switch ($Variant) {
 $flagParts = @($BaseCxxFlags, $variantMacro, $ExtraCxxFlags) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
 $cxxFlags = ($flagParts -join " ").Trim()
 
-if ($Clean -and (Test-Path $ResolvedBuildDir)) {
+if ($Clean -and (Test-Path -LiteralPath $ResolvedBuildDir)) {
     $normRepo = [System.IO.Path]::GetFullPath($RepoRoot).TrimEnd('\', '/')
     $normBuild = [System.IO.Path]::GetFullPath($ResolvedBuildDir).TrimEnd('\', '/')
     $rootDrive = [System.IO.Path]::GetPathRoot($normBuild).TrimEnd('\', '/')
     if ($normBuild -ieq $normRepo -or $normBuild -ieq $rootDrive) {
         throw "Refusing to clean unsafe BuildDir '$ResolvedBuildDir'."
     }
-    Write-Host "Cleaning build directory: $ResolvedBuildDir"
-    Remove-Item -Recurse -Force $ResolvedBuildDir
+    $dir = Get-Item -LiteralPath $normBuild -Force
+    if (-not $dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Refusing to clean a file or linked directory '$normBuild'."
+    }
+    if (Get-ChildItem -LiteralPath $normBuild -Force | Select-Object -First 1) {
+        $cache = Join-Path $normBuild 'CMakeCache.txt'
+        $cacheHome = 'CMAKE_HOME_DIRECTORY:INTERNAL=' + $normRepo.Replace('\','/')
+        $build = 'CMAKE_CACHEFILE_DIR:INTERNAL=' + $normBuild.Replace('\','/')
+        if (-not (Test-Path -LiteralPath $cache -PathType Leaf)) {
+            throw "No CMakeCache.txt in non-empty directory '$normBuild'. Use a new BuildDir."
+        }
+        $cacheLines = Get-Content -LiteralPath $cache -Encoding UTF8
+        if ($cacheHome -notin $cacheLines -or $build -notin $cacheLines) {
+            throw "Refusing to clean an unrelated CMake directory '$normBuild'."
+        }
+    }
+    Write-Host "Cleaning build directory: $normBuild"
+    Remove-Item -Recurse -Force -LiteralPath $normBuild
 }
 
 $cmakeArgs = @(

@@ -50,6 +50,23 @@ if ($Suites.Trim().ToLowerInvariant() -eq "all") {
     }
 }
 
+if (-not $SelectedSuites.Count -or $Warmup -lt 0 -or $Samples -lt 1 -or $CooldownSec -lt 0 -or
+    $TargetNnz -lt 1 -or $TargetMs -le 0 -or $PeakTargetMs -le 0) {
+    throw "Check Suites, Warmup, Samples, CooldownSec, TargetNnz, TargetMs and PeakTargetMs."
+}
+if ("mtx" -in $SelectedSuites) {
+    $mtxFiles = @(Get-ChildItem -LiteralPath $ResolvedDataDir -Recurse -File -Filter "*.mtx" | Sort-Object Name)
+    if (-not $mtxFiles.Count) {
+        throw "No .mtx files under '$ResolvedDataDir'. Run scripts/download_suitesparse.ps1 first."
+    }
+    if ($DataDir -eq "data\suitesparse") {
+        & (Join-Path $PSScriptRoot "download_suitesparse.ps1") -VerifyOnly
+        $mtxFiles = @("G3_circuit","pwtk","wiki-Talk") | ForEach-Object {
+            Get-Item -LiteralPath (Join-Path $ResolvedDataDir "$_\$_.mtx")
+        }
+    }
+}
+
 New-Item -ItemType Directory -Force -Path $ResolvedOutDir | Out-Null
 
 # Topology masks matching Intel Core i7-14650HX (8P+8E)
@@ -63,8 +80,13 @@ $gitBranch = ((& git -C $RepoRoot rev-parse --abbrev-ref HEAD) -join "").Trim()
 $gitDirty = ((@(& git -C $RepoRoot status --short)).Count -gt 0)
 $gppVer = ((& g++ --version | Select-Object -First 1) -join "").Trim()
 $powerScheme = ((& powercfg /getactivescheme) -join " ").Trim()
-$battery = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
-$acPlugged = if ($battery) { ($battery.BatteryStatus -eq 2) } else { $true }
+$acPlugged = $null
+try {
+    $battery = Get-CimInstance Win32_Battery -ErrorAction Stop | Select-Object -First 1
+    if ($battery) { $acPlugged = ($battery.BatteryStatus -eq 2) }
+} catch {
+    Write-Warning "Battery status unavailable. Recording ac_plugged=null."
+}
 $powerReg = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes" -ErrorAction SilentlyContinue
 $overlayAc = if ($powerReg -and $powerReg.ActiveOverlayAcPowerScheme) { [string]$powerReg.ActiveOverlayAcPowerScheme } else { "" }
 
@@ -123,7 +145,7 @@ try {
         $levelsCsv = Join-Path $ResolvedOutDir "stream_levels.csv"
         $sweepCsv = Join-Path $ResolvedOutDir "stream_sweep.csv"
         foreach ($f in @($levelsCsv, $sweepCsv)) {
-            if (Test-Path $f) { Remove-Item -Force $f }
+            if (Test-Path $f) { Remove-Item -Force -LiteralPath $f }
         }
         $streamLevelsConfigs = @(
             @{ T = 1;  Pin = "none"; Mask = $MaskPOnly },
@@ -162,7 +184,7 @@ try {
 
     if ("fp64_peak" -in $SelectedSuites) {
         $peakCsv = Join-Path $ResolvedOutDir "fp64_peak.csv"
-        if (Test-Path $peakCsv) { Remove-Item -Force $peakCsv }
+        if (Test-Path $peakCsv) { Remove-Item -Force -LiteralPath $peakCsv }
         $peakConfigs = @(
             @{ Label = "1T_P";       T = 1;  Pin = "none"; Mask = $MaskPOnly },
             @{ Label = "8T_P_only";  T = 8;  Pin = "none"; Mask = $MaskPOnly },
@@ -187,7 +209,7 @@ try {
 
     if ("sparsity" -in $SelectedSuites) {
         $spCsv = Join-Path $ResolvedOutDir "sparsity.csv"
-        if (Test-Path $spCsv) { Remove-Item -Force $spCsv }
+        if (Test-Path $spCsv) { Remove-Item -Force -LiteralPath $spCsv }
         Invoke-BenchStep -Exe $SpmvExe -Desc "SpMV sparsity 1T P-only (v1,v2)" -ArgList @(
             "--mode", "sparsity",
             "--pattern", "both",
@@ -217,7 +239,7 @@ try {
 
     if ("powerlaw" -in $SelectedSuites) {
         $plCsv = Join-Path $ResolvedOutDir "powerlaw.csv"
-        if (Test-Path $plCsv) { Remove-Item -Force $plCsv }
+        if (Test-Path $plCsv) { Remove-Item -Force -LiteralPath $plCsv }
         Invoke-BenchStep -Exe $SpmvExe -Desc "SpMV powerlaw 1T (v1,v2)" -ArgList @(
             "--mode", "powerlaw",
             "--target-nnz", "$TargetNnz",
@@ -247,7 +269,7 @@ try {
 
     if ("ws_sweep" -in $SelectedSuites) {
         $wsCsv = Join-Path $ResolvedOutDir "ws_sweep.csv"
-        if (Test-Path $wsCsv) { Remove-Item -Force $wsCsv }
+        if (Test-Path $wsCsv) { Remove-Item -Force -LiteralPath $wsCsv }
         Invoke-BenchStep -Exe $SpmvExe -Desc "SpMV ws_sweep 1T P-only (v1,v2)" -ArgList @(
             "--mode", "ws_sweep",
             "--pattern", "both",
@@ -275,7 +297,7 @@ try {
 
     if ("scaling" -in $SelectedSuites) {
         $scCsv = Join-Path $ResolvedOutDir "scaling.csv"
-        if (Test-Path $scCsv) { Remove-Item -Force $scCsv }
+        if (Test-Path $scCsv) { Remove-Item -Force -LiteralPath $scCsv }
         # Hybrid sweep (OS Thread Director, pin=none)
         foreach ($t in @(1, 2, 4, 8, 12, 16, 24)) {
             $klist = if ($t -eq 1) { "v1_scalar,v2_avx2,v3_omp_static,v3b_omp_guided,v4a_omp_nnz_static,v4_omp_nnz_dyn" } else { "v3_omp_static,v3b_omp_guided,v4a_omp_nnz_static,v4_omp_nnz_dyn" }
@@ -340,7 +362,7 @@ try {
 
     if ("cpi" -in $SelectedSuites) {
         $cpiCsv = Join-Path $ResolvedOutDir "cpi.csv"
-        if (Test-Path $cpiCsv) { Remove-Item -Force $cpiCsv }
+        if (Test-Path $cpiCsv) { Remove-Item -Force -LiteralPath $cpiCsv }
         Invoke-BenchStep -Exe $SpmvExe -Desc "SpMV CPI 1T P-only" -ArgList @(
             "--mode", "cpi",
             "--pattern", "both",
@@ -368,57 +390,48 @@ try {
 
     if ("mtx" -in $SelectedSuites) {
         $mtxCsv = Join-Path $ResolvedOutDir "mtx.csv"
-        if (Test-Path $mtxCsv) { Remove-Item -Force $mtxCsv }
-        if (-not (Test-Path $ResolvedDataDir)) {
-            Write-Warning "DataDir '$ResolvedDataDir' does not exist; skipping mtx suite. Run scripts/download_suitesparse.ps1 first."
-        } else {
-            $mtxFiles = @(Get-ChildItem -Path $ResolvedDataDir -Recurse -Filter "*.mtx" | Sort-Object Name)
-            if ($mtxFiles.Count -eq 0) {
-                Write-Warning "No .mtx files found under '$ResolvedDataDir'; skipping mtx suite."
-            } else {
-                foreach ($mf in $mtxFiles) {
-                    $mName = $mf.BaseName
-                    Invoke-BenchStep -Exe $SpmvExe -Desc "SpMV MTX $mName 1T P-only (v1,v2)" -ArgList @(
-                        "--mode", "mtx",
-                        "--mtx", $mf.FullName,
-                        "--mtx-name", $mName,
-                        "--kernels", "v1_scalar,v2_avx2",
-                        "--threads", "1",
-                        "--pin", "none",
-                        "--affinity-hex", $MaskPOnly,
-                        "--warmup", "$Warmup",
-                        "--samples", "$Samples",
-                        "--target-ms", "$TargetMs",
-                        "--csv", $mtxCsv
-                    )
-                    Invoke-BenchStep -Exe $SpmvExe -Desc "SpMV MTX $mName 16T Hybrid (all parallel + sell4)" -ArgList @(
-                        "--mode", "mtx",
-                        "--mtx", $mf.FullName,
-                        "--mtx-name", $mName,
-                        "--kernels", "v3_omp_static,v3b_omp_guided,v4a_omp_nnz_static,v4_omp_nnz_dyn,v5_sell4_static,v5_sell4_dyn",
-                        "--threads", "16",
-                        "--pin", "none",
-                        "--affinity-hex", $MaskHybrid,
-                        "--warmup", "$Warmup",
-                        "--samples", "$Samples",
-                        "--target-ms", "$TargetMs",
-                        "--csv", $mtxCsv
-                    )
-                    Invoke-BenchStep -Exe $SpmvExe -Desc "SpMV MTX $mName 24T Hybrid (parallel + sell4)" -ArgList @(
-                        "--mode", "mtx",
-                        "--mtx", $mf.FullName,
-                        "--mtx-name", $mName,
-                        "--kernels", "v3_omp_static,v3b_omp_guided,v4a_omp_nnz_static,v4_omp_nnz_dyn,v5_sell4_static,v5_sell4_dyn",
-                        "--threads", "24",
-                        "--pin", "none",
-                        "--affinity-hex", $MaskHybrid,
-                        "--warmup", "$Warmup",
-                        "--samples", "$Samples",
-                        "--target-ms", "$TargetMs",
-                        "--csv", $mtxCsv
-                    )
-                }
-            }
+        if (Test-Path $mtxCsv) { Remove-Item -Force -LiteralPath $mtxCsv }
+        foreach ($mf in $mtxFiles) {
+            $mName = $mf.BaseName
+            Invoke-BenchStep -Exe $SpmvExe -Desc "SpMV MTX $mName 1T P-only (v1,v2)" -ArgList @(
+                "--mode", "mtx",
+                "--mtx", $mf.FullName,
+                "--mtx-name", $mName,
+                "--kernels", "v1_scalar,v2_avx2",
+                "--threads", "1",
+                "--pin", "none",
+                "--affinity-hex", $MaskPOnly,
+                "--warmup", "$Warmup",
+                "--samples", "$Samples",
+                "--target-ms", "$TargetMs",
+                "--csv", $mtxCsv
+            )
+            Invoke-BenchStep -Exe $SpmvExe -Desc "SpMV MTX $mName 16T Hybrid (all parallel + sell4)" -ArgList @(
+                "--mode", "mtx",
+                "--mtx", $mf.FullName,
+                "--mtx-name", $mName,
+                "--kernels", "v3_omp_static,v3b_omp_guided,v4a_omp_nnz_static,v4_omp_nnz_dyn,v5_sell4_static,v5_sell4_dyn",
+                "--threads", "16",
+                "--pin", "none",
+                "--affinity-hex", $MaskHybrid,
+                "--warmup", "$Warmup",
+                "--samples", "$Samples",
+                "--target-ms", "$TargetMs",
+                "--csv", $mtxCsv
+            )
+            Invoke-BenchStep -Exe $SpmvExe -Desc "SpMV MTX $mName 24T Hybrid (parallel + sell4)" -ArgList @(
+                "--mode", "mtx",
+                "--mtx", $mf.FullName,
+                "--mtx-name", $mName,
+                "--kernels", "v3_omp_static,v3b_omp_guided,v4a_omp_nnz_static,v4_omp_nnz_dyn,v5_sell4_static,v5_sell4_dyn",
+                "--threads", "24",
+                "--pin", "none",
+                "--affinity-hex", $MaskHybrid,
+                "--warmup", "$Warmup",
+                "--samples", "$Samples",
+                "--target-ms", "$TargetMs",
+                "--csv", $mtxCsv
+            )
         }
     }
 } finally {

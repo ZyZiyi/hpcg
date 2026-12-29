@@ -130,12 +130,12 @@ bool parse_args(int argc, char ** argv, Options & opt) {
     } else if (a == "--warmup") {
       int64_t w = 0;
       const char * v = need_val("--warmup");
-      if (!v || !parse_i64(v, w) || w < 0) return false;
+      if (!v || !parse_i64(v, w) || w < 0 || w > (std::numeric_limits<int>::max)()) return false;
       opt.warmup = static_cast<int>(w);
     } else if (a == "--samples") {
       int64_t s = 0;
       const char * v = need_val("--samples");
-      if (!v || !parse_i64(v, s) || s < 1) return false;
+      if (!v || !parse_i64(v, s) || s < 1 || s > (std::numeric_limits<int>::max)()) return false;
       opt.samples = static_cast<int>(s);
     } else if (a == "--target-ms") {
       const char * v = need_val("--target-ms");
@@ -283,7 +283,9 @@ std::vector<SizeSpec> get_size_specs(const Options & opt) {
         {"L3_12M", 524288, false},
         {"L3_24M", 1048576, false},
         {"DRAM_384M", 16777216, false},
+#if SPMV_HAVE_AVX2_FMA
         {"DRAM_384M_NT", 16777216, true},
+#endif
     };
   }
   // Fine-grained sweep: 64 KiB .. 384 MiB
@@ -337,10 +339,12 @@ int main(int argc, char ** argv) {
 
   const bench::ProcessControlResult ctl =
       bench::apply_bench_process_controls(opt.disable_eco, explicit_mask, opt.pcore_1t_auto);
+  if (!bench::verify_bench_configuration(opt.threads, explicit_mask, ctl)) return 1;
   if (pin_policy != spmv_csr::PinPolicy::None) {
     const int rc = spmv_csr::pin_omp_threads(pin_policy);
-    if (rc < 0) {
-      std::fprintf(stderr, "Warning: pin_omp_threads(%s) failed\n", spmv_csr::pin_policy_name(pin_policy));
+    if (rc != opt.threads) {
+      std::fprintf(stderr, "pin_omp_threads(%s) failed or unsupported\n", spmv_csr::pin_policy_name(pin_policy));
+      return 1;
     }
   }
 

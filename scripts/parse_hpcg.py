@@ -91,7 +91,6 @@ def parse_report(report_path: Path) -> Dict[str, Any]:
     vv_repro = kv.get("Reproducibility Information::Result", "MISSING")
 
     final_valid_key = "Final Summary::HPCG result is VALID with a GFLOP/s rating of"
-    has_valid_banner = final_valid_key in kv
     gflops_final = get_float(final_valid_key)
 
     valid_run = (
@@ -99,7 +98,8 @@ def parse_report(report_path: Path) -> Dict[str, Any]:
         and vv_symmetry == "PASSED"
         and vv_iter_count == "PASSED"
         and vv_repro == "PASSED"
-        and has_valid_banner
+        and math.isfinite(gflops_final)
+        and gflops_final > 0
     )
 
     nx = get_int("Global Problem Dimensions::Global nx")
@@ -125,6 +125,14 @@ def parse_report(report_path: Path) -> Dict[str, Any]:
     gflops_spmv_raw = get_float("GFLOP/s Summary::Raw SpMV")
     gflops_total_raw = get_float("GFLOP/s Summary::Raw Total")
     bw_cg_total_raw_gbs = get_float("GB/s Summary::Raw Total B/W")
+
+    # A truncated report can retain all four banners but lack usable timings.
+    valid_run = (
+        valid_run
+        and min(nx, ny, nz, threads, nrow, nnz, opt_iters_per_set, cg_sets) > 0
+        and total_opt_iters == cg_sets * opt_iters_per_set
+        and all(math.isfinite(v) and v > 0 for v in (time_total_s, time_spmv_s, gflops_spmv_raw))
+    )
 
     k_avg = (nnz / nrow) if nrow > 0 else float("nan")
     spmv_ms_per_call = (time_spmv_s * 1000.0 / spmv_calls) if spmv_calls > 0 else float("nan")
@@ -203,12 +211,8 @@ def summarize_csv(
     baseline_threads: int,
 ) -> None:
     groups: Dict[tuple, List[Dict[str, str]]] = {}
-    skipped_invalid = 0
     with raw_csv.open("r", newline="", encoding="utf-8") as f:
         for r in csv.DictReader(f):
-            if str(r.get("valid_run", "")).lower() != "true":
-                skipped_invalid += 1
-                continue
             key = (
                 r["variant"],
                 int(r["nx"]),
@@ -219,11 +223,8 @@ def summarize_csv(
             )
             groups.setdefault(key, []).append(r)
 
-    if skipped_invalid > 0:
-        print(
-            f"WARNING: Skipped {skipped_invalid} invalid V&V row(s) in {raw_csv} when summarizing.",
-            file=sys.stderr,
-        )
+    if not groups or any(r["valid_run"].lower() != "true" for group in groups.values() for r in group):
+        raise ValueError(f"Cannot summarize an empty or failed V&V run set: {raw_csv}")
 
     def stats(vals: List[float]) -> Dict[str, float]:
         med = statistics.median(vals)
@@ -335,6 +336,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="HPCG 3.1 report parser and CSV aggregator.")
     parser.add_argument("--report", type=Path, help="Path to HPCG-Benchmark_3.1_*.txt")
     parser.add_argument("--check-vv", action="store_true", help="Exit non-zero if any of the 4 V&V checks fail")
+    parser.add_argument("--expect-threads", type=int, help="Check the reported OpenMP team size")
+    parser.add_argument("--expect-grid", nargs=3, type=int, metavar=("NX", "NY", "NZ"))
     parser.add_argument("--json", action="store_true", help="Print parsed result as JSON")
     parser.add_argument("--append-csv", type=Path, help="Append parsed metrics row to CSV")
     parser.add_argument("--timestamp", default="")
@@ -365,6 +368,10 @@ def main() -> int:
         parser.error("Provide --report or --summarize-csv")
 
     data = parse_report(args.report)
+    if args.expect_threads is not None and data["threads"] != args.expect_threads:
+        parser.error(f"expected {args.expect_threads} threads, got {data['threads']}")
+    if args.expect_grid is not None and [data[k] for k in ("nx", "ny", "nz")] != args.expect_grid:
+        parser.error(f"reported grid differs from {args.expect_grid}")
     data.update(
         {
             "timestamp": args.timestamp,

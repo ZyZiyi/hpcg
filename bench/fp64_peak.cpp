@@ -107,12 +107,12 @@ bool parse_args(int argc, char ** argv, Options & opt) {
     } else if (a == "--warmup") {
       int64_t w = 0;
       const char * v = need_val("--warmup");
-      if (!v || !parse_i64(v, w) || w < 0) return false;
+      if (!v || !parse_i64(v, w) || w < 0 || w > (std::numeric_limits<int>::max)()) return false;
       opt.warmup = static_cast<int>(w);
     } else if (a == "--samples") {
       int64_t s = 0;
       const char * v = need_val("--samples");
-      if (!v || !parse_i64(v, s) || s < 1) return false;
+      if (!v || !parse_i64(v, s) || s < 1 || s > (std::numeric_limits<int>::max)()) return false;
       opt.samples = static_cast<int>(s);
     } else if (a == "--target-ms") {
       const char * v = need_val("--target-ms");
@@ -335,10 +335,12 @@ int main(int argc, char ** argv) {
 
   const bench::ProcessControlResult ctl =
       bench::apply_bench_process_controls(opt.disable_eco, explicit_mask, opt.pcore_1t_auto);
+  if (!bench::verify_bench_configuration(opt.threads, explicit_mask, ctl)) return 1;
   if (pin_policy != spmv_csr::PinPolicy::None) {
     const int rc = spmv_csr::pin_omp_threads(pin_policy);
-    if (rc < 0) {
-      std::fprintf(stderr, "Warning: pin_omp_threads(%s) failed\n", spmv_csr::pin_policy_name(pin_policy));
+    if (rc != opt.threads) {
+      std::fprintf(stderr, "pin_omp_threads(%s) failed or unsupported\n", spmv_csr::pin_policy_name(pin_policy));
+      return 1;
     }
   }
 
@@ -392,7 +394,7 @@ int main(int argc, char ** argv) {
   const double gflops_med = (st.median > 0.0) ? (total_flops / (st.median * 1e9)) : 0.0;
   const double gflops_max = (st.min_val > 0.0) ? (total_flops / (st.min_val * 1e9)) : 0.0;
   const double gflops_mean = (st.mean > 0.0) ? (total_flops / (st.mean * 1e9)) : 0.0;
-  const double est_core_ghz_1t = (active_threads == 1) ? (gflops_med / 16.0) : 0.0;
+  const double est_core_ghz_1t = (SPMV_HAVE_AVX2_FMA && active_threads == 1) ? (gflops_med / 16.0) : 0.0;
   const double flops_per_tsc_cycle = (cst.median > 0.0) ? (total_flops / cst.median) : 0.0;
 
   std::printf("=== FP64 Peak (AVX2+FMA=%d) | label=%s | threads=%d | pin=%s | affinity=%s | ecoqos_off=%d ===\n",

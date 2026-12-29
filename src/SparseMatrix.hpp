@@ -169,9 +169,11 @@ inline void DeleteMatrix(SparseMatrix & A) {
     delete [] A.mtxIndL[i];
   }
 #else
-  delete [] A.matrixValues[0];
-  delete [] A.mtxIndG[0];
-  delete [] A.mtxIndL[0];
+  if (A.localNumberOfRows > 0) {
+    delete [] A.matrixValues[0];
+    delete [] A.mtxIndG[0];
+    delete [] A.mtxIndL[0];
+  }
 #endif
   if (A.title)                  delete [] A.title;
   if (A.nonzerosInRow)             delete [] A.nonzerosInRow;
