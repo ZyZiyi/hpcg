@@ -10,7 +10,7 @@
 | **核心仓库（本仓库）** | https://github.com/ZyZiyi/hpcg | SpMV 优化代码、独立稀疏度微基准、构建/测试/复现与绘图脚本 |
 | **资料仓库** | https://github.com/ZyZiyi/hpcg-docs | 项目规划、统一测法规范、数据来源与许可、实验日志、报告与 PPT |
 
-**向上游 PR** 为“无”。仅在自有 fork 内合并 PR。课程代码位于 [`opt/spmv-csr`](https://github.com/ZyZiyi/hpcg/tree/opt/spmv-csr)，合并前请显式检出该分支。
+**向上游 PR**：[#91](https://github.com/hpcg-benchmark/hpcg/pull/91)（基于上游基线 `114602d` 的纯净分支 `pr/spmv-csr-opt`，仅包含宏隔离的 SpMV/CSR 核心优化及 `src/init.cpp` OpenMP 竞态修复，当前 Open 等待审阅）；完整课程代码、微基准与脚本开发于 [`opt/spmv-csr`](https://github.com/ZyZiyi/hpcg/tree/opt/spmv-csr) 并合并至本仓库 `master`。
 
 ## 实验平台与工具链（Windows 11 本地基准环境）
 
