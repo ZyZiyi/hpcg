@@ -113,10 +113,11 @@ def plot_fig4_1(step2_dir: Path, pin_dir: Path, stream_levels: List[Dict[str, st
     cols = [colors_map[v] for v, _, _ in order]
 
     bars = ax1.bar(x, bws, color=cols, width=0.66, edgecolor="#222222", linewidth=0.6, zorder=3)
-    ax1.axhline(89.6, color="#34495e", linestyle=":", linewidth=1.2, zorder=1, label="DDR5-5600 理论峰值 (89.6 GB/s)")
-    ax1.axhline(dram_nt, color="#8e44ad", linestyle="--", linewidth=1.3, zorder=1, label=f"STREAM 变体 无RFO 16T ({dram_nt:.1f} GB/s)")
-    ax1.axhline(dram_rfo, color="#16a085", linestyle="-.", linewidth=1.2, zorder=1, label=f"STREAM 变体 标准 16T ({dram_rfo:.1f} GB/s)")
+    ax1.axhline(89.6, color="#34495e", linestyle=":", linewidth=1.2, zorder=2, label="DDR5-5600 理论峰值 (89.6 GB/s)")
+    ax1.axhline(dram_nt, color="#8e44ad", linestyle="--", linewidth=1.3, zorder=2, label=f"STREAM 变体 无RFO 16T ({dram_nt:.1f} GB/s)")
+    ax1.axhline(dram_rfo, color="#16a085", linestyle="-.", linewidth=1.2, zorder=2, label=f"STREAM 变体 标准 16T ({dram_rfo:.1f} GB/s)")
 
+    label_box = dict(boxstyle="round,pad=0.14", facecolor="white", edgecolor="none", alpha=0.98)
     for bar, bw, spd in zip(bars, bws, spds):
         ax1.text(
             bar.get_x() + bar.get_width() / 2.0,
@@ -127,8 +128,8 @@ def plot_fig4_1(step2_dir: Path, pin_dir: Path, stream_levels: List[Dict[str, st
             fontsize=7.1,
             fontweight="bold" if bw > 66.0 else "normal",
             color="#c0392b" if bw > 66.0 else "#222222",
-            zorder=5,
-            bbox=dict(boxstyle="square,pad=0.06", fc="white", ec="none", alpha=0.86),
+            zorder=6,
+            bbox=label_box,
         )
 
     ax1.set_xticks(x)
@@ -156,9 +157,13 @@ def plot_fig4_1(step2_dir: Path, pin_dir: Path, stream_levels: List[Dict[str, st
 
     for i, (r3, r4) in enumerate(zip(v3_bws, v4_bws)):
         gain = (r4 / r3 - 1.0) * 100.0
-        ax2.text(xg[i] - w / 2, r3 + 1.0, f"{r3:.1f}", ha="center", va="bottom", fontsize=7.6)
-        ax2.text(xg[i] + w / 2, r4 + 1.0, f"{r4:.1f}", ha="center", va="bottom", fontsize=7.6, fontweight="bold")
+        ax2.text(xg[i] - w / 2, r3 + 1.0, f"{r3:.1f}", ha="center", va="bottom",
+                 fontsize=7.6, bbox=label_box, zorder=6)
+        ax2.text(xg[i] + w / 2, r4 + 1.0, f"{r4:.1f}", ha="center", va="bottom",
+                 fontsize=7.6, fontweight="bold", bbox=label_box, zorder=6)
         top_y = max(r3, r4) + 5.2
+        if abs(top_y - dram_nt) < 1.6:
+            top_y = dram_nt + 1.6
         ax2.text(
             xg[i],
             top_y,
@@ -168,16 +173,17 @@ def plot_fig4_1(step2_dir: Path, pin_dir: Path, stream_levels: List[Dict[str, st
             fontsize=8.1,
             fontweight="bold",
             color="#c0392b" if gain > 25.0 else "#2c3e50",
-            bbox=dict(boxstyle="round,pad=0.18", fc="#fdecea" if gain > 25.0 else "#f4f6f7", ec="none"),
+            bbox=label_box,
+            zorder=6,
         )
 
-    ax2.axhline(dram_nt, color="#8e44ad", linestyle="--", linewidth=1.1, alpha=0.8)
+    ax2.axhline(dram_nt, color="#8e44ad", linestyle="--", linewidth=1.1, alpha=0.8, zorder=2)
     ax2.set_xticks(xg)
     ax2.set_xticklabels([g[0] for g in groups], fontsize=8.3)
     ax2.set_ylabel("SpMV 有效带宽 CSR64 (GB/s)")
-    ax2.set_ylim(0, 84)
+    ax2.set_ylim(0, 92)
     ax2.set_title("(b) 8P+8E 异构核硬绑核与负载均衡消融 (*含MG频差)")
-    ax2.legend(loc="lower right", framealpha=0.92, fontsize=8.0)
+    ax2.legend(loc="upper center", ncol=2, framealpha=0.92, fontsize=8.0)
 
     fig.tight_layout()
     fig.savefig(out_path)
@@ -226,7 +232,7 @@ def plot_fig4_2(
     sell = dict(zip(ks_bs, bw_bs))
     # Annotate x-vector cache residency transitions (nnz=20M -> x = 8 * 20M / k)
     ax1.axvline(16, color="#2980b9", linestyle=":", linewidth=1.0, alpha=0.55)
-    ax1.text(17.2, 42.0, "x=10 MB\n(<30MB L3)", fontsize=7.8, color="#1f618d",
+    ax1.text(16.8, 48.0, "x=10 MB\n(<30MB L3)", fontsize=7.8, color="#1f618d",
              bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none", alpha=0.82))
     ax1.axvline(128, color="#2980b9", linestyle=":", linewidth=1.0, alpha=0.55)
     ax1.text(136, 40.0, f"x=1.25 MB (入 L2)\nRandom 恢复至 {random[128] / band[128]:.1%}", fontsize=7.8, color="#1f618d",
@@ -566,7 +572,7 @@ def plot_fig4_4(
     ws_gf = fval(ws_l3, "gflops_median")
     ax.scatter([fval(ws_l3, "ai_csr64")], [fval(ws_l3, "gflops_median")], color="#1abc9c", marker="*", s=145, edgecolor="black", linewidth=0.7, zorder=8, label=f"L3 驻留 SpMV (25 MB, {ws_gf:.1f} GF/s)")
     ax.annotate(f"L3 驻留 SpMV (25 MB)\n{ws_gf:.2f} GF/s (突破 DRAM 屋顶)", xy=(fval(ws_l3, "ai_csr64"), fval(ws_l3, "gflops_median")),
-                xytext=(0.056, 46.0), arrowprops=dict(arrowstyle="->", color="#117864", lw=1.0), fontsize=7.8, color="#0e6251",
+                xytext=(0.053, 112.0), arrowprops=dict(arrowstyle="->", color="#117864", lw=1.0), fontsize=7.8, color="#0e6251",
                 bbox=dict(boxstyle="round,pad=0.16", fc="white", ec="#a3e4d7", alpha=0.92), zorder=9)
 
     ax.set_xlim(0.05, 32.0)
